@@ -44,7 +44,7 @@
 #   export SCHEME="${ALLOWED_DATA_ROOT}/out/pst2_scheme.csv"           # or out/_preview/pst2_scheme.csv
 #   export ALLOWLIST_MANIFEST="${ALLOWED_DATA_ROOT}/out/manifest.json" # optional (or out/_preview/manifest.json)
 #   export PST2_LOOKUP="${ALLOWED_DATA_ROOT}/PST2_Code_Lookup.json"
-#   export EXPECTED_LOOKUP_SHA256=7710e99b923cc9e612b5a7f2a835b22a7eb7678eb51c1e795950ee7c62ca953d
+#   export EXPECTED_LOOKUP_SHA256=83a66e9ca300c671f921ab2e3e94e5a3c440a2d654eb8c4126988dd1549cdc12
 #   export OUT=/path/to/outputs/pst2_v2
 #   export INIT_CKPT=/path/to/checkpoints/encoder_init.bin             # optional (encoder warm-start)
 #   export BASELINE_METRICS_JSON=/path/to/baseline_val_metrics.json    # optional (enables non-regression gate)
@@ -93,7 +93,7 @@ ENTRY="${REPO}/finetune.py"
 
 ALLOWLIST_MANIFEST=${ALLOWLIST_MANIFEST:-""}
 BASELINE_METRICS_JSON=${BASELINE_METRICS_JSON:-""}
-EXPECTED_LOOKUP_SHA256=${EXPECTED_LOOKUP_SHA256:-"7710e99b923cc9e612b5a7f2a835b22a7eb7678eb51c1e795950ee7c62ca953d"}
+EXPECTED_LOOKUP_SHA256=${EXPECTED_LOOKUP_SHA256:-"83a66e9ca300c671f921ab2e3e94e5a3c440a2d654eb8c4126988dd1549cdc12"}
 INIT_CKPT=${INIT_CKPT:-""}
 RUN_SUFFIX=${RUN_SUFFIX:-"pst2_v2_run1"}
 SOURCE_VERSION=${SOURCE_VERSION:-"pst2_v2"}

@@ -964,7 +964,7 @@ class TestFinetuneAndSbatchExample(unittest.TestCase):
                 "--all-codes-file", "scheme.csv",
                 "--all-codes-col", "label",
                 "--pst2-lookup", "PST2_Code_Lookup.json",
-                "--expected-lookup-sha256", "7710e99b923cc9e612b5a7f2a835b22a7eb7678eb51c1e795950ee7c62ca953d",
+                "--expected-lookup-sha256", "83a66e9ca300c671f921ab2e3e94e5a3c440a2d654eb8c4126988dd1549cdc12",
                 "--rebuild-cache",
                 "--resume-mode", "init",
                 "--only-encoder",

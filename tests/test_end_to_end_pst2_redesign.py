@@ -1383,7 +1383,7 @@ class TestEndToEndPST2Redesign(unittest.TestCase):
         """Always-run parity check matching pst2-training-pipeline synthetic_combinations_parity.json."""
         pinned_fixture = {
             "pinned_lookup": {
-                "sha256": "7710e99b923cc9e612b5a7f2a835b22a7eb7678eb51c1e795950ee7c62ca953d",
+                "sha256": "83a66e9ca300c671f921ab2e3e94e5a3c440a2d654eb8c4126988dd1549cdc12",
                 "no_stated_occ_uuid": "ea390331-c0b0-438a-bb7d-8633eb790e2c",
             },
             "mulberry32": {"seed": 20260514},
