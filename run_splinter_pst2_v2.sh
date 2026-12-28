@@ -35,7 +35,14 @@
 #   - /home/adl38/alexis/pst2-training-pipeline/PST2_Code_Lookup.json
 #     (pinned SHA-256: 83a66e9ca300c671f921ab2e3e94e5a3c440a2d654eb8c4126988dd1549cdc12)
 #   - /home/adl38/alexis/pst2-training-pipeline/out/manifest.json
-#     (optional; set ALLOWLIST_MANIFEST="" to disable --allowlist-manifest)
+#     (NOT passed by default, matching slurm_finetune_pst2_v2.example.sbatch:
+#     data_lineage_allowlist.json intentionally marks PST2_Code_Lookup.json as
+#     status="excluded" / derived_compatibility_lookup_generated_from_pst2_csv,
+#     so passing out/manifest.json via --allowlist-manifest causes finetune.py
+#     validate_repo_data_path to reject --pst2-lookup. Repo containment via
+#     --allowed-data-root and pinned lookup digest via --expected-lookup-sha256
+#     remain enforced. Set ALLOWLIST_MANIFEST explicitly to opt in with a
+#     compatible manifest.)
 #
 # Default output directory:
 #   - /home/adl38/alexis/occpast_runs/mixer-pst2_v2_splinter
@@ -96,7 +103,7 @@ Default paths & pins:
   DATA                    : \${ALLOWED_DATA_ROOT}/out/final_training_data.csv
   SCHEME                  : \${ALLOWED_DATA_ROOT}/out/pst2_scheme.csv
   PST2_LOOKUP             : \${ALLOWED_DATA_ROOT}/PST2_Code_Lookup.json
-  ALLOWLIST_MANIFEST      : \${ALLOWED_DATA_ROOT}/out/manifest.json (set "" to disable)
+  ALLOWLIST_MANIFEST      : <disabled> (opt-in env override; matches Slurm template)
   EXPECTED_LOOKUP_SHA256  : ${DEFAULT_EXPECTED_LOOKUP_SHA256}
   OUT_ROOT                : ${DEFAULT_OUT_ROOT}
   SAVE_DIR                : \${OUT_ROOT}/mixer-\${RUN_SUFFIX}
@@ -212,8 +219,13 @@ ALLOWED_DATA_ROOT="${ALLOWED_DATA_ROOT:-${DEFAULT_ALLOWED_DATA_ROOT}}"
 DATA="${DATA:-${ALLOWED_DATA_ROOT}/out/final_training_data.csv}"
 SCHEME="${SCHEME:-${ALLOWED_DATA_ROOT}/out/pst2_scheme.csv}"
 PST2_LOOKUP="${PST2_LOOKUP:-${ALLOWED_DATA_ROOT}/PST2_Code_Lookup.json}"
-# Single '-' (without ':') allows ALLOWLIST_MANIFEST="" to disable --allowlist-manifest explicitly.
-ALLOWLIST_MANIFEST="${ALLOWLIST_MANIFEST-${ALLOWED_DATA_ROOT}/out/manifest.json}"
+# Default empty (matches slurm_finetune_pst2_v2.example.sbatch): omit --allowlist-manifest by
+# default because data_lineage_allowlist.json intentionally marks PST2_Code_Lookup.json as
+# excluded (derived_compatibility_lookup_generated_from_pst2_csv), causing finetune.py
+# provenance checks to reject --pst2-lookup. Repo containment (--allowed-data-root) and pinned
+# lookup digest (--expected-lookup-sha256) remain enforced; set ALLOWLIST_MANIFEST explicitly to
+# opt in with a compatible manifest.
+ALLOWLIST_MANIFEST="${ALLOWLIST_MANIFEST:-}"
 EXPECTED_LOOKUP_SHA256="${EXPECTED_LOOKUP_SHA256:-${DEFAULT_EXPECTED_LOOKUP_SHA256}}"
 
 OUT_ROOT="${OUT_ROOT:-${DEFAULT_OUT_ROOT}}"
