@@ -33,6 +33,13 @@ from histocc.formatter import (
     BlockyFormatter,
     construct_general_purpose_formatter,
 )
+from histocc.provenance import (
+    DEFAULT_TRAINING_DATA_REPO,
+    ProvenanceError,
+    validate_no_occpast_occupational_path,
+    validate_repo_data_path,
+)
+from histocc.pst2_lookup import CANONICAL_PST2_CODE_WIDTH, validate_slot_capacity
 from histocc.utils import wandb_init, load_states
 from histocc.utils.distributed import configure_slurm_env
 
@@ -114,13 +121,56 @@ def parse_args() -> argparse.Namespace:
 
     # Word frequency look-up for input augmentation
     parser.add_argument('--fn-word-freq', type=str, default=None, help='Filename for 2-column .csv-file ("word", "freq") to use for input string augmentation random word insertions.')
+    parser.add_argument('--allowed-data-root', type=str, default=None, help='Allowed training repository root (defaults to /home/alexis/pst2-training-pipeline for PST2 runs).')
+    parser.add_argument('--allowlist-manifest', type=str, default=None, help='Optional SHA-256 allowlist manifest for provenance enforcement.')
 
     args = parser.parse_args()
 
     if args.log_wandb and not has_wandb:
         raise ImportError('Specified --log-wandb, but wandb is not installed')
 
-    # TODO add checks on file paths and directories
+    is_pst2_run = (
+        'pst' in str(args.target_col_naming or '').lower()
+        or any('pst' in str(c).lower() for c in (args.target_cols or ()))
+    )
+    if is_pst2_run:
+        if args.block_size != CANONICAL_PST2_CODE_WIDTH:
+            raise ValueError(
+                f'PST2 training requires --block-size {CANONICAL_PST2_CODE_WIDTH} (9 components), '
+                f'got {args.block_size}.'
+            )
+        if args.allowed_data_root is None:
+            args.allowed_data_root = str(DEFAULT_TRAINING_DATA_REPO)
+
+    if args.target_cols is not None:
+        validate_slot_capacity(len(args.target_cols))
+    for p in (args.train_data or []):
+        validate_no_occpast_occupational_path(p, role='train_data')
+        if args.allowed_data_root is not None:
+            validate_repo_data_path(
+                p,
+                allowed_data_root=args.allowed_data_root,
+                role='train_data',
+                allowlist_manifest=args.allowlist_manifest,
+            )
+    for p in (args.val_data or []):
+        validate_no_occpast_occupational_path(p, role='val_data')
+        if args.allowed_data_root is not None:
+            validate_repo_data_path(
+                p,
+                allowed_data_root=args.allowed_data_root,
+                role='val_data',
+                allowlist_manifest=args.allowlist_manifest,
+            )
+    if args.fn_word_freq is not None:
+        validate_no_occpast_occupational_path(args.fn_word_freq, role='word_freq')
+        if args.allowed_data_root is not None:
+            validate_repo_data_path(
+                args.fn_word_freq,
+                allowed_data_root=args.allowed_data_root,
+                role='word_freq',
+                allowlist_manifest=args.allowlist_manifest,
+            )
 
     return args
 

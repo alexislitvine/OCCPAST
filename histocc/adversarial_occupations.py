@@ -451,6 +451,13 @@ def generate_random_strings(num_strings, system = 'hisco', no_occ_labels = [-1],
     Returns:
     pd.DataFrame: DataFrame containing random strings, label -1, and a random valid language.
     """
+    if "pst" in str(system).lower():
+        from .provenance import ProvenanceError
+
+        raise ProvenanceError(
+            f"Refusing to synthesize random gibberish labels for PST2/PSTI system {system!r}. "
+            "Use audited negative pools inside /home/alexis/pst2-training-pipeline (histocc.negative_pool)."
+        )
     random_strings = [generate_advanced_gibberish() for _ in range(num_strings)]
 
     valid_languages = [lang for lang in langs if lang != 'unk']
@@ -471,20 +478,39 @@ def generate_random_strings(num_strings, system = 'hisco', no_occ_labels = [-1],
     return result
 
 
-def load_training_data(data_path = "Data/Training_data", toyload=False, verbose = True, sample_size = None, return_lang_counts = False):
+def load_training_data(
+    data_path=None,
+    toyload=False,
+    verbose=True,
+    sample_size=None,
+    return_lang_counts=False,
+    *,
+    allowed_data_root=None,
+    allowlist_manifest=None,
+):
     """
     Loads and combines training data from CSV files in the specified folder.
 
-    Parameters:
-    data_path (str): The folder containing the CSV files.
-    toyload (bool): If True, loads only a small subset of data for testing.
-    verbose (bool): If True, prints progress information.
-    sample_size (float): Number of observations to read. Defaults to reading all
-    return_lang_countsreturn_lang_counts (bool): Should each language's proportion be estimated and returned. (Used in 'translated_strings_wrapper')
-
-    Returns:
-    tuple: The combined dataframe of training data and a dictionary with lang. counts (if return_lang_counts is True).
+    Req 1 provenance policy: has NO legacy OCCPAST default path; rejects empty or
+    obsolete OCCPAST paths AND enforces strict containment inside
+    ``allowed_data_root`` (defaults to ``/home/alexis/pst2-training-pipeline``).
     """
+    from .provenance import DEFAULT_TRAINING_DATA_REPO, ProvenanceError, validate_repo_data_path
+
+    if data_path is None:
+        raise ProvenanceError(
+            "load_training_data() requires an explicit data_path inside "
+            f"{DEFAULT_TRAINING_DATA_REPO} (legacy OCCPAST default 'Data/Training_data' is disabled)."
+        )
+    eff_root = DEFAULT_TRAINING_DATA_REPO if allowed_data_root is None else allowed_data_root
+    data_path = str(
+        validate_repo_data_path(
+            data_path,
+            allowed_data_root=eff_root,
+            role="adversarial_training_data",
+            allowlist_manifest=allowlist_manifest,
+        )
+    )
     if os.path.isfile(data_path) and data_path.endswith(".csv"):
         # If the provided path is a single CSV file
         df = pd.read_csv(data_path)

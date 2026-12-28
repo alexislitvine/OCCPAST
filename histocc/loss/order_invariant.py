@@ -1,23 +1,601 @@
 '''
-Implementation of loss function for seq2seq model which is
-invariant to the order of which "blocks" (i.e., HISCO codes)
-are predicted.
+Implementation of loss functions for seq2seq occupation coding models:
 
-The motivation is that we do not particularly care whether
-a model predicts whether an occupational description corresponds
-to
-    1) Farmer & fisher
-    2) Fisher & farmer
-Further, we cannot guarantee that our labels adhere to some well-
-defined structure which makes the order of labels inferable from
-the occupational description.
+1. Legacy order-invariant losses (preserved for archived checkpoints & HISCO/v1):
+   - ``OrderInvariantSeq2SeqCrossEntropy``
+   - ``BlockOrderInvariantLoss`` (with opt-in ``guard_all_positive_gate`` fix)
 
+2. Package E canonical PST2 v2 sequence objective:
+   - ``CanonicalPST2TargetBatch`` & ``build_canonical_pst2_targets_and_masks``
+     (pure-Python/NumPy testable)
+   - ``CanonicalPST2SequenceLoss``:
+     * Serializes distinct valid codes in canonical UUID order for teacher forcing.
+     * Applies masked component cross-entropy ONLY on active blocks ``1..k``.
+     * Explicitly supervises the first unused block's stop token (``PAD_IDX`` at
+       block ``k + 1``, position ``0``) when ``1 <= k < slot_capacity``.
+     * Masks all subsequent forced padding positions.
+     * Terminates deterministically at capacity ``k == slot_capacity`` (zero stop loss).
+     * Masks occupational loss cleanly on ``no_signal`` / empty / overflow / unknown
+       rows so every loss is finite even when 0 rows in a batch have valid targets.
 '''
 
-import torch
-from torch import nn, Tensor
+from __future__ import annotations
 
-class OrderInvariantSeq2SeqCrossEntropy(nn.Module):
+from dataclasses import dataclass
+from typing import Any, Collection, Mapping, Sequence
+
+import numpy as np
+
+try:
+    import torch
+    from torch import nn, Tensor
+    import torch.nn.functional as F
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover - pure-Python environments without torch
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    Tensor = Any  # type: ignore[misc,assignment]
+    F = None  # type: ignore[assignment]
+    _HAS_TORCH = False
+
+from ..formatter.constants import BOS_IDX, EOS_IDX, PAD_IDX
+from ..formatter.general_purpose import construct_pst2_v2_formatter
+from ..input_profiles import HARD_MAX_PREDICTED_CODES
+from ..pst2_lookup import (
+    CANONICAL_PST2_CODE_WIDTH,
+    CANONICAL_PST2_SLOT_CAPACITY,
+    LookupValidationError,
+    PST2Lookup,
+    canonicalize_pst2_code,
+    canonicalize_pst2_targets,
+    is_tbd_code,
+)
+from ..target_cleaning import clean_target_value
+
+_ModuleBase = nn.Module if _HAS_TORCH else object
+
+
+def _require_torch(cls_name: str) -> None:
+    if not _HAS_TORCH:
+        raise ImportError(
+            f"PyTorch is required to instantiate {cls_name}, but 'torch' is not installed."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Package E: Pure-Python / NumPy Canonical Target & Mask Builder
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CanonicalPST2TargetBatch:
+    """Canonical PST2 v2 sequence targets and explicit component/stop/padding masks."""
+
+    target_seq: np.ndarray              # [B, slot_capacity * block_size + 2] (BOS + code_region + EOS)
+    code_region_targets: np.ndarray     # [B, slot_capacity * block_size]
+    supervised_targets: np.ndarray      # [B, slot_capacity * block_size] (ignore_index on masked positions)
+    component_mask: np.ndarray          # [B, slot_capacity * block_size] bool (active blocks 1..k)
+    stop_mask: np.ndarray               # [B, slot_capacity * block_size] bool (block k+1 pos 0 if k < cap)
+    forced_pad_mask: np.ndarray         # [B, slot_capacity * block_size] bool (masked forced padding)
+    distinct_counts: np.ndarray         # [B] int64 in [0, slot_capacity]
+    occupational_loss_mask: np.ndarray  # [B] bool (False on no_signal/empty/overflow/quarantined)
+    canonical_codes: tuple[tuple[str, ...], ...]
+    dispositions: tuple[str, ...]
+    slot_capacity: int
+    block_size: int
+    pad_idx: int
+    bos_idx: int
+    eos_idx: int
+    ignore_index: int
+
+    @property
+    def valid_row_count(self) -> int:
+        return int(np.sum(self.occupational_loss_mask))
+
+    @property
+    def component_token_count(self) -> int:
+        return int(np.sum(self.component_mask))
+
+    @property
+    def stop_token_count(self) -> int:
+        return int(np.sum(self.stop_mask))
+
+
+def _to_numpy_int_array(arr: Any) -> np.ndarray:
+    if _HAS_TORCH and torch is not None and isinstance(arr, torch.Tensor):
+        return arr.detach().cpu().numpy().astype(np.int64)
+    return np.asarray(arr, dtype=np.int64)
+
+
+def _to_numpy_bool_array(arr: Any) -> np.ndarray:
+    if _HAS_TORCH and torch is not None and isinstance(arr, torch.Tensor):
+        return arr.detach().cpu().numpy().astype(bool)
+    return np.asarray(arr, dtype=bool)
+
+
+def _infer_distinct_counts_from_code_region(
+    code_region: np.ndarray,
+    *,
+    slot_capacity: int,
+    block_size: int,
+    pad_idx: int,
+) -> np.ndarray:
+    batch_size = code_region.shape[0]
+    counts = np.zeros((batch_size,), dtype=np.int64)
+    for i in range(batch_size):
+        k = 0
+        for block_idx in range(slot_capacity):
+            start = block_idx * block_size
+            end = start + block_size
+            block = code_region[i, start:end]
+            if np.all(block == pad_idx) or int(block[0]) == pad_idx:
+                break
+            k += 1
+        counts[i] = k
+    return counts
+
+
+def build_canonical_pst2_targets_and_masks(
+    *,
+    code_sets: Sequence[Sequence[Any] | Mapping[str, Any] | None] | None = None,
+    target_seq: Any | None = None,
+    distinct_counts: Sequence[int] | Any | None = None,
+    occupational_loss_mask: Sequence[bool | int | float] | Any | None = None,
+    formatter: Any | None = None,
+    lookup: PST2Lookup | None = None,
+    valid_codes: Collection[str] | None = None,
+    slot_capacity: int = CANONICAL_PST2_SLOT_CAPACITY,
+    block_size: int = CANONICAL_PST2_CODE_WIDTH,
+    pad_idx: int = PAD_IDX,
+    bos_idx: int = BOS_IDX,
+    eos_idx: int = EOS_IDX,
+    ignore_index: int = -100,
+) -> CanonicalPST2TargetBatch:
+    """Build canonical PST2 v2 targets and exact component / stop / forced-pad masks.
+
+    Provide either:
+    - ``code_sets`` (raw slot code lists or ``{"slots": ..., "curies": ...}`` mappings per row), OR
+    - ``target_seq`` (pre-encoded sequences of shape ``[B, slot_capacity * block_size + 2]`` with
+      BOS/EOS or ``[B, slot_capacity * block_size]`` without BOS/EOS).
+
+    Supervision rules on the code region of length ``L = slot_capacity * block_size``:
+    - Masked rows (``occupational_loss_mask == False`` or ``k == 0``): all positions masked
+      (``component_mask=False``, ``stop_mask=False``, ``forced_pad_mask=True``,
+      ``supervised_targets=ignore_index``).
+    - Valid rows with ``1 <= k < slot_capacity``:
+      * ``component_mask[0 : k * block_size] = True`` (active blocks ``1..k``).
+      * ``stop_mask[k * block_size] = True`` with ``supervised_targets[k * block_size] = pad_idx``
+        (explicit stop supervision at block ``k + 1``, position ``0``).
+      * ``forced_pad_mask[k * block_size + 1 :] = True`` with ``supervised_targets = ignore_index``.
+    - Valid rows at capacity ``k == slot_capacity``:
+      * ``component_mask[0 : slot_capacity * block_size] = True`` (all blocks supervised).
+      * ``stop_mask[:] = False`` (deterministic termination at capacity).
+      * ``forced_pad_mask[:] = False``.
+    """
+    if (code_sets is None) == (target_seq is None):
+        raise ValueError("Provide exactly one of 'code_sets' or 'target_seq'.")
+
+    if isinstance(slot_capacity, bool) or isinstance(block_size, bool):
+        raise ValueError(f"slot_capacity and block_size must be integers, got {(slot_capacity, block_size)!r}.")
+    slot_cap = int(slot_capacity)
+    blk_size = int(block_size)
+    if slot_cap < 1 or slot_cap > HARD_MAX_PREDICTED_CODES:
+        raise ValueError(
+            f"slot_capacity must be within [1, {HARD_MAX_PREDICTED_CODES}], got {slot_cap}."
+        )
+    if blk_size < 1:
+        raise ValueError(f"block_size must be >= 1, got {blk_size}.")
+
+    code_region_len = slot_cap * blk_size
+    full_seq_len = code_region_len + 2
+
+    canonical_codes_list: list[tuple[str, ...]] = []
+    dispositions_list: list[str] = []
+
+    if code_sets is not None:
+        batch_size = len(code_sets)
+        eff_formatter = (
+            formatter
+            if formatter is not None
+            else construct_pst2_v2_formatter(slot_capacity=slot_cap, block_size=blk_size)
+        )
+        valid_code_set: set[str] | None = None
+        if valid_codes is not None:
+            valid_code_set = set()
+            for vc in valid_codes:
+                vc_clean = clean_target_value(vc, allow_question_mark=False)
+                if vc_clean is None:
+                    continue
+                if blk_size == CANONICAL_PST2_CODE_WIDTH:
+                    try:
+                        vc_clean = canonicalize_pst2_code(
+                            vc_clean, width=blk_size, allow_shorter_than_8=False
+                        )
+                    except LookupValidationError:
+                        pass
+                valid_code_set.add(vc_clean)
+
+        full_targets = np.full((batch_size, full_seq_len), pad_idx, dtype=np.int64)
+        full_targets[:, 0] = bos_idx
+        full_targets[:, -1] = eos_idx
+        counts_arr = np.zeros((batch_size,), dtype=np.int64)
+        occ_mask_arr = np.zeros((batch_size,), dtype=bool)
+
+        user_occ_mask = (
+            _to_numpy_bool_array(occupational_loss_mask)
+            if occupational_loss_mask is not None
+            else None
+        )
+        if user_occ_mask is not None and len(user_occ_mask) != batch_size:
+            raise ValueError(
+                f"occupational_loss_mask length ({len(user_occ_mask)}) != batch_size ({batch_size})."
+            )
+
+        for i, raw_entry in enumerate(code_sets):
+            if raw_entry is None:
+                raw_slots: Sequence[Any] = ()
+                raw_curies: Any = None
+            elif isinstance(raw_entry, Mapping):
+                raw_slots = raw_entry.get("slots", raw_entry.get("codes", ())) or ()
+                raw_curies = raw_entry.get("curies")
+            elif isinstance(raw_entry, str):
+                raw_slots = (raw_entry,)
+                raw_curies = None
+            else:
+                raw_slots = tuple(raw_entry)
+                raw_curies = None
+
+            if lookup is not None:
+                res = canonicalize_pst2_targets(
+                    raw_slots,
+                    lookup,
+                    curies=raw_curies,
+                    slot_capacity=slot_cap,
+                )
+                if res.is_overflow or res.disposition == "overflow":
+                    canonical_codes_list.append(())
+                    dispositions_list.append("overflow")
+                    counts_arr[i] = 0
+                    occ_mask_arr[i] = False
+                    continue
+                if res.issues or res.disposition == "quarantined":
+                    canonical_codes_list.append(())
+                    dispositions_list.append("quarantined")
+                    counts_arr[i] = 0
+                    occ_mask_arr[i] = False
+                    continue
+                if res.distinct_count == 0 or res.disposition == "empty":
+                    canonical_codes_list.append(())
+                    dispositions_list.append("empty")
+                    counts_arr[i] = 0
+                    occ_mask_arr[i] = False
+                    continue
+
+                codes_canon = tuple(res.distinct_machine_codes)
+                encoded = eff_formatter.transform_label(list(codes_canon))
+                full_targets[i] = np.asarray(encoded, dtype=np.int64)
+                counts_arr[i] = len(codes_canon)
+                occ_mask_arr[i] = True if user_occ_mask is None else bool(user_occ_mask[i])
+                canonical_codes_list.append(codes_canon)
+                dispositions_list.append("valid" if occ_mask_arr[i] else "masked")
+            else:
+                cleaned_codes: list[str] = []
+                had_invalid = False
+                for raw_val in raw_slots:
+                    val = clean_target_value(raw_val, allow_question_mark=False)
+                    if val is None:
+                        continue
+                    if is_tbd_code(val):
+                        had_invalid = True
+                        break
+                    if blk_size == CANONICAL_PST2_CODE_WIDTH and getattr(
+                        eff_formatter, "fixed_width_zero_pad", False
+                    ):
+                        try:
+                            val = canonicalize_pst2_code(
+                                val, width=blk_size, allow_shorter_than_8=False
+                            )
+                        except LookupValidationError:
+                            had_invalid = True
+                            break
+                    if valid_code_set is not None and val not in valid_code_set:
+                        had_invalid = True
+                        break
+                    cleaned_codes.append(val)
+
+                if had_invalid:
+                    canonical_codes_list.append(())
+                    dispositions_list.append("quarantined")
+                    counts_arr[i] = 0
+                    occ_mask_arr[i] = False
+                    continue
+
+                dedup_sorted = tuple(sorted(set(cleaned_codes)))
+                if len(dedup_sorted) > slot_cap:
+                    canonical_codes_list.append(())
+                    dispositions_list.append("overflow")
+                    counts_arr[i] = 0
+                    occ_mask_arr[i] = False
+                    continue
+                if len(dedup_sorted) == 0:
+                    canonical_codes_list.append(())
+                    dispositions_list.append("empty")
+                    counts_arr[i] = 0
+                    occ_mask_arr[i] = False
+                    continue
+
+                try:
+                    encoded = eff_formatter.transform_label(list(dedup_sorted))
+                except Exception:
+                    canonical_codes_list.append(())
+                    dispositions_list.append("quarantined")
+                    counts_arr[i] = 0
+                    occ_mask_arr[i] = False
+                    continue
+
+                full_targets[i] = np.asarray(encoded, dtype=np.int64)
+                counts_arr[i] = len(dedup_sorted)
+                occ_mask_arr[i] = True if user_occ_mask is None else bool(user_occ_mask[i])
+                canonical_codes_list.append(dedup_sorted)
+                dispositions_list.append("valid" if occ_mask_arr[i] else "masked")
+
+        code_region = full_targets[:, 1:-1]
+    else:
+        raw_seq = _to_numpy_int_array(target_seq)
+        if raw_seq.ndim != 2:
+            raise ValueError(f"target_seq must be 2D, got shape {raw_seq.shape}.")
+        batch_size, seq_len = raw_seq.shape
+        if seq_len == full_seq_len:
+            full_targets = raw_seq.copy()
+            code_region = full_targets[:, 1:-1]
+        elif seq_len == code_region_len:
+            code_region = raw_seq.copy()
+            full_targets = np.full((batch_size, full_seq_len), pad_idx, dtype=np.int64)
+            full_targets[:, 0] = bos_idx
+            full_targets[:, 1:-1] = code_region
+            full_targets[:, -1] = eos_idx
+        else:
+            raise ValueError(
+                f"target_seq second dimension ({seq_len}) must equal "
+                f"{full_seq_len} (with BOS/EOS) or {code_region_len} (code region)."
+            )
+
+        if distinct_counts is not None:
+            counts_arr = _to_numpy_int_array(distinct_counts)
+            if counts_arr.shape != (batch_size,):
+                raise ValueError(
+                    f"distinct_counts shape {counts_arr.shape} != ({batch_size},)."
+                )
+            counts_arr = np.clip(counts_arr, 0, slot_cap)
+        else:
+            counts_arr = _infer_distinct_counts_from_code_region(
+                code_region,
+                slot_capacity=slot_cap,
+                block_size=blk_size,
+                pad_idx=pad_idx,
+            )
+
+        if occupational_loss_mask is not None:
+            occ_mask_arr = _to_numpy_bool_array(occupational_loss_mask)
+            if occ_mask_arr.shape != (batch_size,):
+                raise ValueError(
+                    f"occupational_loss_mask shape {occ_mask_arr.shape} != ({batch_size},)."
+                )
+            occ_mask_arr = occ_mask_arr & (counts_arr > 0)
+        else:
+            occ_mask_arr = counts_arr > 0
+
+        for i in range(batch_size):
+            canonical_codes_list.append(())
+            if occ_mask_arr[i]:
+                dispositions_list.append("valid")
+            elif counts_arr[i] == 0:
+                dispositions_list.append("empty")
+            else:
+                dispositions_list.append("masked")
+
+    # Build exact component, stop, and forced-padding masks.
+    component_mask = np.zeros((batch_size, code_region_len), dtype=bool)
+    stop_mask = np.zeros((batch_size, code_region_len), dtype=bool)
+    forced_pad_mask = np.zeros((batch_size, code_region_len), dtype=bool)
+    supervised_targets = np.full((batch_size, code_region_len), int(ignore_index), dtype=np.int64)
+
+    for i in range(batch_size):
+        k = int(counts_arr[i])
+        if (not bool(occ_mask_arr[i])) or k <= 0:
+            forced_pad_mask[i, :] = True
+            continue
+
+        k = min(k, slot_cap)
+        cutoff = k * blk_size
+        component_mask[i, :cutoff] = True
+        supervised_targets[i, :cutoff] = code_region[i, :cutoff]
+
+        if k < slot_cap:
+            stop_mask[i, cutoff] = True
+            supervised_targets[i, cutoff] = pad_idx
+            if cutoff + 1 < code_region_len:
+                forced_pad_mask[i, cutoff + 1:] = True
+        # When k == slot_cap: deterministic termination at capacity -> no stop_mask, no forced_pad_mask.
+
+    return CanonicalPST2TargetBatch(
+        target_seq=full_targets,
+        code_region_targets=code_region,
+        supervised_targets=supervised_targets,
+        component_mask=component_mask,
+        stop_mask=stop_mask,
+        forced_pad_mask=forced_pad_mask,
+        distinct_counts=counts_arr,
+        occupational_loss_mask=occ_mask_arr,
+        canonical_codes=tuple(canonical_codes_list),
+        dispositions=tuple(dispositions_list),
+        slot_capacity=slot_cap,
+        block_size=blk_size,
+        pad_idx=pad_idx,
+        bos_idx=bos_idx,
+        eos_idx=eos_idx,
+        ignore_index=int(ignore_index),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Package E: Canonical PST2 Sequence Loss (PyTorch)
+# ---------------------------------------------------------------------------
+
+
+class CanonicalPST2SequenceLoss(_ModuleBase):
+    """Canonical-order teacher-forced sequence loss with explicit boundary stop supervision.
+
+    Implements Package E objective item 1:
+    - Applies masked component cross-entropy ONLY on active blocks ``1..k``.
+    - Explicitly supervises the stop token (``PAD_IDX``) at block ``k + 1`` position ``0``
+      whenever ``1 <= k < nb_blocks``.
+    - Masks all subsequent forced padding tokens.
+    - Terminates deterministically at capacity ``k == nb_blocks`` (zero stop supervision).
+    - Masks occupational loss completely on ``no_signal`` / empty / overflow rows so every
+      loss value is finite even when 0 rows in a batch have valid targets.
+    """
+
+    def __init__(
+        self,
+        pad_idx: int = PAD_IDX,
+        nb_blocks: int = CANONICAL_PST2_SLOT_CAPACITY,
+        block_size: int = CANONICAL_PST2_CODE_WIDTH,
+        stop_loss_weight: float = 1.0,
+        label_smoothing: float = 0.0,
+        debug: bool = False,
+    ):
+        _require_torch("CanonicalPST2SequenceLoss")
+        super().__init__()
+        if (
+            isinstance(nb_blocks, bool)
+            or int(nb_blocks) < 1
+            or int(nb_blocks) > HARD_MAX_PREDICTED_CODES
+        ):
+            raise ValueError(
+                f"nb_blocks must be within [1, {HARD_MAX_PREDICTED_CODES}], got {nb_blocks!r}."
+            )
+        if isinstance(block_size, bool) or int(block_size) < 1:
+            raise ValueError(f"block_size must be >= 1, got {block_size!r}.")
+        self.pad_idx = int(pad_idx)
+        self.nb_blocks = int(nb_blocks)
+        self.slot_capacity = int(nb_blocks)
+        self.block_size = int(block_size)
+        self.stop_loss_weight = float(stop_loss_weight)
+        self.label_smoothing = float(label_smoothing)
+        self.debug = bool(debug)
+        self.last_debug: dict[str, Any] | None = None
+        self.last_components: dict[str, Any] = {}
+
+    def _infer_counts_torch(self, code_targets: Tensor) -> Tensor:
+        batch_size = int(code_targets.size(0))
+        reshaped = code_targets.view(batch_size, self.nb_blocks, self.block_size)
+        block_active = reshaped[:, :, 0] != self.pad_idx
+        # Count leading active blocks monotonically
+        cum_active = torch.cumprod(block_active.long(), dim=1)
+        return cum_active.sum(dim=1)
+
+    def forward(
+        self,
+        yhat: Tensor,
+        target: Tensor,
+        gold_num_codes: Tensor | None = None,
+        occupational_loss_mask: Tensor | None = None,
+        return_components: bool = False,
+    ) -> Tensor | tuple[Tensor, dict[str, Any]]:
+        code_region_len = self.nb_blocks * self.block_size
+        batch_size = int(yhat.size(0))
+        vocab_size = int(yhat.size(-1))
+        device = yhat.device
+
+        if int(yhat.size(1)) == code_region_len + 1:
+            logits = yhat[:, :code_region_len, :]
+        elif int(yhat.size(1)) == code_region_len:
+            logits = yhat
+        else:
+            raise ValueError(
+                f"Expected yhat sequence dim {code_region_len + 1} or {code_region_len}, "
+                f"got {int(yhat.size(1))}."
+            )
+
+        if int(target.size(1)) == code_region_len + 2:
+            code_targets = target[:, 1:1 + code_region_len].long()
+        elif int(target.size(1)) == code_region_len:
+            code_targets = target.long()
+        else:
+            raise ValueError(
+                f"Expected target sequence dim {code_region_len + 2} or {code_region_len}, "
+                f"got {int(target.size(1))}."
+            )
+
+        if gold_num_codes is not None:
+            counts = gold_num_codes.to(device=device, dtype=torch.long).clamp(0, self.nb_blocks)
+        else:
+            counts = self._infer_counts_torch(code_targets)
+
+        if occupational_loss_mask is not None:
+            occ_mask = occupational_loss_mask.to(device=device, dtype=torch.bool) & (counts > 0)
+        else:
+            occ_mask = counts > 0
+
+        positions = torch.arange(code_region_len, device=device, dtype=torch.long).unsqueeze(0)
+        cutoff = (counts * self.block_size).unsqueeze(1)
+
+        component_mask = occ_mask.unsqueeze(1) & (positions < cutoff)
+        stop_mask = occ_mask.unsqueeze(1) & (counts < self.nb_blocks).unsqueeze(1) & (positions == cutoff)
+
+        # Construct CE targets: real component tokens on component_mask, PAD_IDX on stop_mask.
+        ce_targets = torch.where(
+            stop_mask,
+            torch.full_like(code_targets, self.pad_idx),
+            code_targets,
+        )
+
+        ce_per_token = F.cross_entropy(
+            logits.reshape(-1, vocab_size),
+            ce_targets.reshape(-1),
+            reduction="none",
+            label_smoothing=self.label_smoothing,
+        ).view(batch_size, code_region_len)
+
+        comp_count = int(component_mask.sum().item())
+        stop_count = int(stop_mask.sum().item())
+
+        zero_with_grad = logits.sum() * 0.0
+        if comp_count > 0:
+            component_loss = (ce_per_token * component_mask.to(ce_per_token.dtype)).sum() / float(comp_count)
+        else:
+            component_loss = zero_with_grad
+
+        if stop_count > 0:
+            stop_loss = (ce_per_token * stop_mask.to(ce_per_token.dtype)).sum() / float(stop_count)
+        else:
+            stop_loss = zero_with_grad
+
+        total_loss = component_loss + self.stop_loss_weight * stop_loss
+
+        components = {
+            "seq2seq_total": float(total_loss.detach().item()),
+            "seq2seq_component": float(component_loss.detach().item()),
+            "seq2seq_stop": float(stop_loss.detach().item()),
+            "component_tokens": comp_count,
+            "stop_tokens": stop_count,
+            "valid_rows": int(occ_mask.sum().item()),
+            "total_rows": batch_size,
+        }
+        self.last_components = components
+
+        if return_components:
+            return total_loss, components
+        return total_loss
+
+
+# ---------------------------------------------------------------------------
+# Legacy Losses (preserved for archived checkpoints & HISCO / v1 parity)
+# ---------------------------------------------------------------------------
+
+
+class OrderInvariantSeq2SeqCrossEntropy(_ModuleBase):
     '''
     seq2seq-style loss function for sequences consisting of
     `nb_blocks` blocks, all of size `block_size`. Note that
@@ -26,55 +604,6 @@ class OrderInvariantSeq2SeqCrossEntropy(nn.Module):
     when predicting it, by placing its prediction in a later
     block than the associated label, see discussion in
     https://github.com/christianvedels/OccCANINE/issues/79
-
-    The module consists of two types of losses:
-
-    1) BLOCK ORDER-INVARIANT CLASSIFICATION
-    For each target block, calculate the loss with respect
-    to all `nb_blocks` candidate blocks, using ordinary
-    cross entropy as the loss function. Then choose the
-    smallest of the `nb_blocks` candidate losses as the loss
-    with respect to the given target block. Do so for each
-    of the `nb_blocks` target blocks and average these to
-    obtain the final loss related to the block order-invariant
-    classification loss.
-
-    Note that the above procedure is calculated separately
-    for each observation in the input batch, i.e., for the
-    first target block, two different observations in the same
-    batch may end up selecting different candidate blocks.
-
-    Additionally, since most targets consist mainly of empty
-    blocks, which are denoted using the `pad_idx` value,
-    we ignore its index when calculating the loss. This ensures
-    that the loss for the second target block only depends on
-    the observations in the batch for which the second target
-    block is not empty.
-
-    2) PUSH TOWARDS SPARSITY
-    To ensure the model is pushed towards only producing as
-    many candidates as there are actual non-empty target blocks,
-    apply cross entropy with respect to the entire sequence,
-    using `pad_idx` as the target value.
-
-    Parameters
-    ----------
-    pad_idx : int
-        Which index used to represent padding.
-    nb_blocks : int
-        Number of blocks. Excluding BOS and EOS tokens, each
-        sequence has length `nb_blocks * block_size`.
-    block_size : int
-        Number of elements in each block. Excluding BOS and EOS
-        tokens, each sequence has length `nb_blocks * block_size`.
-    push_to_pad_scale_factor : float
-        Scaling factor applied to the second part of the loss.
-        The total loss consists of the first part of the loss
-        added with this times the second part of the loss.
-    push_to_pad_label_smoothing : float
-        Label smoothing factor applied to the second part of the
-        loss.
-
     '''
     def __init__(
             self,
@@ -84,11 +613,18 @@ class OrderInvariantSeq2SeqCrossEntropy(nn.Module):
             push_to_pad_scale_factor: float = 0.05,
             push_to_pad_label_smoothing: float = 0.0,
     ):
+        _require_torch("OrderInvariantSeq2SeqCrossEntropy")
         super().__init__()
+        if isinstance(nb_blocks, bool) or int(nb_blocks) < 1 or int(nb_blocks) > HARD_MAX_PREDICTED_CODES:
+            raise ValueError(
+                f"nb_blocks must be within [1, {HARD_MAX_PREDICTED_CODES}], got {nb_blocks!r}."
+            )
+        if isinstance(block_size, bool) or int(block_size) < 1:
+            raise ValueError(f"block_size must be >= 1, got {block_size!r}.")
 
         self.pad_idx = pad_idx
-        self.nb_blocks = nb_blocks
-        self.block_size = block_size
+        self.nb_blocks = int(nb_blocks)
+        self.block_size = int(block_size)
         self.push_to_pad_scale_factor = push_to_pad_scale_factor
 
         # Loss to push towards occupations, and where loss is
@@ -129,9 +665,6 @@ class OrderInvariantSeq2SeqCrossEntropy(nn.Module):
         losses = []
 
         for target_block in range(self.nb_blocks):
-            # Look at target block and calculate loss
-            # with respect to all candidate predictions
-
             start_idx = target_block * self.block_size
             end_idx = start_idx + self.block_size
 
@@ -154,6 +687,8 @@ class OrderInvariantSeq2SeqCrossEntropy(nn.Module):
             block_loss, _ = block_losses.min(dim=1)
             losses.append(block_loss.mean())
 
+        if not losses:
+            return yhat.sum() * 0.0
         return sum(losses) / len(losses) # scale to ensure invariant to number of target blocks
 
     def forward(
@@ -161,27 +696,6 @@ class OrderInvariantSeq2SeqCrossEntropy(nn.Module):
             yhat: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS + 1, VOCAB]
             target: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS + 2]
     ) -> Tensor: # pylint: disable=C0116
-        '''
-        Forward pass for the loss calculation.
-
-        Parameters
-        ----------
-        yhat : Tensor
-            [BATCH_SIZE, `block_size * nb_blocks + 1`, VOCAB_SIZE]-shaped tensor
-            consisting of the output from a forward pass from a model. The model
-            does not predict the initial BOS-token, but there is space for a final
-            EOS token, which explains the `+ 1`-part of the tensor's second dimension.
-        target : Tensor
-            [BATCH_SIZE, `block_size * nb_blocks + 2`]-shaped tensor consisting
-            of the target corresponding to the model output from the given forward
-            pass. Includes BOS and EOS tokens, which explain the `+ 2`-part of the
-            tensor's second dimension.
-
-        Returns
-        -------
-        Tensor
-            Total loss stored as a 1-element tensor.
-        '''
         yhat = yhat.permute(0, 2, 1)[:, :, :-1] # -> [BATCH_SIZE, VOCAB, BLOCK_SIZE * NB_BLOCKS]
         target = target[:, 1:-1] # ignore initial BOS and final EOS
 
@@ -193,59 +707,12 @@ class OrderInvariantSeq2SeqCrossEntropy(nn.Module):
         return loss
 
 
-class BlockOrderInvariantLoss(nn.Module):
+class BlockOrderInvariantLoss(_ModuleBase):
     '''
-    seq2seq-style loss function for sequences consisting of
-    `nb_blocks` blocks, all of size `block_size`. The module
-    consists of two types of losses:
-
-    1) BLOCK ORDER-INVARIANT CLASSIFICATION
-    For each target block, calculate the loss with respect
-    to the first k candidate blocks, where k is the number
-    of target blocks in the specific observation, i.e., this
-    may vary between observations in the same batch. Then
-    choose the smallest of the k candidate losses as the loss
-    with respect to the given target block. Do so for each
-    of the k target blocks and average these to obtain the
-    final loss related to the block order-invariant classi-
-    fication loss.
-
-    Note that the above procedure is calculated separately
-    for each observation in the input batch, i.e., for the
-    first target block, two different observations in the same
-    batch may end up selecting different candidate blocks.
-
-    Additionally, since most targets consist mainly of empty
-    blocks, which are denoted using the `pad_idx` value,
-    we ignore its index when calculating the loss. This ensures
-    that the loss for the second target block only depends on
-    the observations in the batch for which the second target
-    block is not empty.
-
-    2) PUSH TOWARDS SPARSITY
-    To ensure the model is pushed towards only producing as
-    many candidates as there are actual non-empty target blocks,
-    apply cross entropy with respect to the blocks with no target
-    block, once again at the level of the individual observation.
-
-    Parameters
-    ----------
-    pad_idx : int
-        Which index used to represent padding.
-    nb_blocks : int
-        Number of blocks. Excluding BOS and EOS tokens, each
-        sequence has length `nb_blocks * block_size`.
-    block_size : int
-        Number of elements in each block. Excluding BOS and EOS
-        tokens, each sequence has length `nb_blocks * block_size`.
-    push_to_pad_scale_factor : float
-        Scaling factor applied to the second part of the loss.
-        The total loss consists of the first part of the loss
-        added with this times the second part of the loss.
-    push_to_pad_label_smoothing : float
-        Label smoothing factor applied to the second part of the
-        loss.
-
+    Legacy block order-invariant seq2seq loss (preserved for compatibility).
+    Optionally guards the block-2 gate against zero positive weight on
+    all-positive batches via ``guard_all_positive_gate=True`` or
+    ``gate_pos_weight_min > 0``.
     '''
     def __init__(
             self,
@@ -256,6 +723,8 @@ class BlockOrderInvariantLoss(nn.Module):
             push_to_pad_label_smoothing: float = 0.0,
             gate_weight: float = 2.0,
             gate_pos_weight_max: float = 20.0,
+            gate_pos_weight_min: float = 0.0,
+            guard_all_positive_gate: bool = False,
             coverage_penalty_weight: float = 0.0,
             coverage_penalty_eps: float = 1e-6,
             enforce_double_coverage_weight: float = 0.0,
@@ -263,14 +732,27 @@ class BlockOrderInvariantLoss(nn.Module):
             enforce_no_pad_inside_block_weight: float = 0.0,
             debug: bool = False,
     ):
+        _require_torch("BlockOrderInvariantLoss")
         super().__init__()
+        if isinstance(nb_blocks, bool) or int(nb_blocks) < 1 or int(nb_blocks) > HARD_MAX_PREDICTED_CODES:
+            raise ValueError(
+                f"nb_blocks must be within [1, {HARD_MAX_PREDICTED_CODES}], got {nb_blocks!r}."
+            )
+        if isinstance(block_size, bool) or int(block_size) < 1:
+            raise ValueError(f"block_size must be >= 1, got {block_size!r}.")
 
         self.pad_idx = pad_idx
-        self.nb_blocks = nb_blocks
-        self.block_size = block_size
+        self.nb_blocks = int(nb_blocks)
+        self.block_size = int(block_size)
         self.push_to_pad_scale_factor = push_to_pad_scale_factor
         self.gate_weight = gate_weight
         self.gate_pos_weight_max = gate_pos_weight_max
+        self.guard_all_positive_gate = bool(guard_all_positive_gate)
+        self.gate_pos_weight_min = (
+            max(1.0, float(gate_pos_weight_min))
+            if self.guard_all_positive_gate
+            else float(gate_pos_weight_min)
+        )
         self.coverage_penalty_weight = coverage_penalty_weight
         self.coverage_penalty_eps = coverage_penalty_eps
         self.enforce_double_coverage_weight = enforce_double_coverage_weight
@@ -279,14 +761,11 @@ class BlockOrderInvariantLoss(nn.Module):
         self.debug = debug
         self.last_debug: dict | None = None
 
-        # Loss to push towards occupations, and where loss is
-        # invariant towards the order of predicted "blocks"
         self.cross_entropy = nn.CrossEntropyLoss(
             ignore_index=pad_idx,
             reduction='none',
         )
 
-        # Loss to push towards padding
         self.padding_cross_entropy = nn.CrossEntropyLoss(
             label_smoothing=push_to_pad_label_smoothing,
             reduction='none',
@@ -296,9 +775,6 @@ class BlockOrderInvariantLoss(nn.Module):
             size=(1, self.nb_blocks * self.block_size),
             fill_value=self.pad_idx,
         )
-        # We need to register the mask as a buffer to ensure it
-        # is correctly moved to new device when loss module is
-        # moved
         self.register_buffer('padding_mask', padding_mask)
 
     def _push_to_pad(
@@ -314,13 +790,8 @@ class BlockOrderInvariantLoss(nn.Module):
         )
 
         if gold_num_codes is None:
-            # Block-wise push towards padding
             padding_loss = padding_loss.view(yhat.size(0), self.nb_blocks, self.block_size).mean(dim=2)
-
-            # Only count as loss if no target block, otherwise set to zero
-            # to not push towards padding where predictions should occur
             padding_loss[~target_mask] = 0
-
             per_sample = padding_loss.mean(dim=1)
             return (per_sample.mean(), per_sample) if return_per_sample else per_sample.mean()
 
@@ -359,8 +830,8 @@ class BlockOrderInvariantLoss(nn.Module):
 
     def _order_invariant_loss_debug(
             self,
-            yhat: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS, VOCAB]
-            target: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS]
+            yhat: Tensor,
+            target: Tensor,
             target_mask: Tensor,
             gold_num_codes: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -406,12 +877,13 @@ class BlockOrderInvariantLoss(nn.Module):
             losses.append(block_loss[valid_mask].mean())
 
         per_sample_loss = per_sample_loss / per_sample_count.clamp(min=1)
-        return sum(losses) / len(losses), per_sample_loss, best_idx, best_loss, valid_blocks
+        mean_loss = (sum(losses) / len(losses)) if losses else (yhat.sum() * 0.0)
+        return mean_loss, per_sample_loss, best_idx, best_loss, valid_blocks
 
     def _order_invariant_loss(
             self,
-            yhat: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS, VOCAB]
-            target: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS]
+            yhat: Tensor,
+            target: Tensor,
             target_mask: Tensor,
             gold_num_codes: Tensor | None = None,
     ) -> Tensor:
@@ -420,9 +892,6 @@ class BlockOrderInvariantLoss(nn.Module):
             gold_num_codes = (~target_mask).sum(dim=1)
 
         for target_block in range(self.nb_blocks):
-            # Look at target block and calculate loss
-            # with respect to all candidate predictions
-
             start_idx = target_block * self.block_size
             end_idx = start_idx + self.block_size
             valid_mask = gold_num_codes > target_block
@@ -442,39 +911,23 @@ class BlockOrderInvariantLoss(nn.Module):
                 block_losses.append(block_loss)
 
             block_losses = torch.cat(block_losses, dim=1)
-
-            # Disregard block losses from candidate blocks which are
-            # beyond number of target blocks
             block_losses[target_mask] = torch.inf
 
             block_loss, _ = block_losses.min(dim=1)
             losses.append(block_loss[valid_mask].mean())
 
-        return sum(losses) / len(losses) # scale to ensure invariant to number of target blocks
+        if not losses:
+            return yhat.sum() * 0.0
+        return sum(losses) / len(losses)
 
     def _get_target_mask(
             self,
-            target: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS]
+            target: Tensor,
     ) -> Tensor:
-        # Number of target blocks for each observation in batch
         num_target_blocks = torch.argmax((target == self.pad_idx).long(), dim=1) // self.block_size
-
-        # If there are NO padding elements, i.e., number of target
-        # blocks equals self.nb_blocks, the above code will wrongly
-        # lead to everything being set to True (where it should be
-        # False). This occurs as num_target_blocks will only contain
-        # zeros for the respective target, meaning the argmax above
-        # will lead to a zero. We know that zero should NEVER occur,
-        # and we can thus fix this by casting all zeros to the maximum
-        # number of target blocks
         num_target_blocks[num_target_blocks == 0] = self.nb_blocks
-
-        # 0:self.nb_blocks-arrangement used to create mask
         arrangement = torch.arange(self.nb_blocks).expand(len(target), -1).to(self.padding_mask.device)
-
-        # Mask to indicate which block losses should be discarded
         target_mask = arrangement >= num_target_blocks.unsqueeze(1)
-
         return target_mask
 
     def _get_target_mask_from_gold(
@@ -488,37 +941,13 @@ class BlockOrderInvariantLoss(nn.Module):
 
     def forward(
             self,
-            yhat: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS + 1, VOCAB]
-            target: Tensor, # [BATCH_SIZE, BLOCK_SIZE * NB_BLOCKS + 2]
+            yhat: Tensor,
+            target: Tensor,
             gold_num_codes: Tensor | None = None,
     ) -> Tensor: # pylint: disable=C0116
-        '''
-        Forward pass for the loss calculation.
+        yhat = yhat.permute(0, 2, 1)[:, :, :-1]
+        target = target[:, 1:-1]
 
-        Parameters
-        ----------
-        yhat : Tensor
-            [BATCH_SIZE, `block_size * nb_blocks + 1`, VOCAB_SIZE]-shaped tensor
-            consisting of the output from a forward pass from a model. The model
-            does not predict the initial BOS-token, but there is space for a final
-            EOS token, which explains the `+ 1`-part of the tensor's second dimension.
-        target : Tensor
-            [BATCH_SIZE, `block_size * nb_blocks + 2`]-shaped tensor consisting
-            of the target corresponding to the model output from the given forward
-            pass. Includes BOS and EOS tokens, which explain the `+ 2`-part of the
-            tensor's second dimension.
-
-        Returns
-        -------
-        Tensor
-            Total loss stored as a 1-element tensor.
-        '''
-        yhat = yhat.permute(0, 2, 1)[:, :, :-1] # -> [BATCH_SIZE, VOCAB, BLOCK_SIZE * NB_BLOCKS]
-        target = target[:, 1:-1] # ignore initial BOS and final EOS
-
-        # If a target consists of k blocks, only count the first
-        # k candidate blocks as relevant prediction and push all
-        # other towards padding
         target_mask = self._get_target_mask(target) if gold_num_codes is None else self._get_target_mask_from_gold(gold_num_codes)
 
         if self.debug:
@@ -549,7 +978,11 @@ class BlockOrderInvariantLoss(nn.Module):
             neg_mask = gold_num_codes == 1
             n_pos = pos_mask.sum().clamp(min=1)
             n_neg = neg_mask.sum()
-            pos_weight = (n_neg / n_pos).clamp(max=self.gate_pos_weight_max).to(gate_ce.dtype)
+            ratio = (n_neg / n_pos)
+            if self.gate_pos_weight_min > 0.0:
+                pos_weight = ratio.clamp(min=self.gate_pos_weight_min, max=self.gate_pos_weight_max).to(gate_ce.dtype)
+            else:
+                pos_weight = ratio.clamp(max=self.gate_pos_weight_max).to(gate_ce.dtype)
             weights = torch.ones_like(gate_ce)
             weights[pos_mask] = self.gate_weight * pos_weight
             weights[neg_mask] = self.gate_weight
@@ -586,7 +1019,6 @@ class BlockOrderInvariantLoss(nn.Module):
                 )
             denom = doubles.sum().clamp(min=1)
             double_coverage_loss = per_sample_double_coverage.sum() / denom
-
 
         no_pad_inside_block_loss = 0.0
         per_sample_no_pad_inside_block = None

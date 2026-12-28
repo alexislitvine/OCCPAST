@@ -40,29 +40,59 @@ class TestDataLoaderArgParsing(unittest.TestCase):
             self.assertIn("Keep workers alive between epochs", content,
                          "finetune.py should have descriptive help for --persistent-workers")
     
-    def test_finetune_with_wrapper_dataloader_args(self):
-        """Test that finetune_with_wrapper.py accepts DataLoader arguments."""
-        finetune_wrapper_path = os.path.join(os.path.dirname(__file__), '..', 'finetune_with_wrapper.py')
-        self.assertTrue(os.path.exists(finetune_wrapper_path), 
-                       "finetune_with_wrapper.py should exist")
-        
-        with open(finetune_wrapper_path, 'r') as f:
-            content = f.read()
-            # Check that the arguments are defined
-            self.assertIn("--prefetch-factor", content, 
-                         "finetune_with_wrapper.py should have --prefetch-factor argument")
-            self.assertIn("--pin-memory", content, 
-                         "finetune_with_wrapper.py should have --pin-memory argument")
-            self.assertIn("--persistent-workers", content, 
-                         "finetune_with_wrapper.py should have --persistent-workers argument")
-            
-            # Check that they're passed to wrapper.finetune()
-            self.assertIn("prefetch_factor=args.prefetch_factor", content,
-                         "finetune_with_wrapper.py should pass prefetch_factor to wrapper.finetune()")
-            self.assertIn("pin_memory=args.pin_memory", content,
-                         "finetune_with_wrapper.py should pass pin_memory to wrapper.finetune()")
-            self.assertIn("persistent_workers=args.persistent_workers", content,
-                         "finetune_with_wrapper.py should pass persistent_workers to wrapper.finetune()")
+    def test_finetune_cli_dataloader_args_and_kwargs_behavior(self):
+        """Test real finetune.py CLI DataLoader parsing and worker-only kwarg gating."""
+        import finetune
+
+        # Zero workers: worker-only kwargs (prefetch_factor, persistent_workers) must be omitted.
+        zero_args = finetune.parse_args([
+            "--num-workers", "0",
+            "--pin-memory",
+            "--prefetch-factor", "16",
+            "--persistent-workers",
+        ])
+        zero_kwargs = finetune.build_dataloader_kwargs(
+            num_workers=zero_args.num_workers,
+            pin_memory=zero_args.pin_memory,
+            prefetch_factor=zero_args.prefetch_factor,
+            persistent_workers=zero_args.persistent_workers,
+        )
+        self.assertEqual(zero_kwargs, {"num_workers": 0, "pin_memory": True})
+        self.assertNotIn("prefetch_factor", zero_kwargs)
+        self.assertNotIn("persistent_workers", zero_kwargs)
+
+        # Positive workers: requested pin_memory, prefetch_factor, and persistent_workers are honored.
+        worker_args = finetune.parse_args([
+            "--num-workers", "8",
+            "--pin-memory",
+            "--prefetch-factor", "16",
+            "--persistent-workers",
+        ])
+        worker_kwargs = finetune.build_dataloader_kwargs(
+            num_workers=worker_args.num_workers,
+            pin_memory=worker_args.pin_memory,
+            prefetch_factor=worker_args.prefetch_factor,
+            persistent_workers=worker_args.persistent_workers,
+        )
+        self.assertEqual(
+            worker_kwargs,
+            {
+                "num_workers": 8,
+                "pin_memory": True,
+                "persistent_workers": True,
+                "prefetch_factor": 16,
+            },
+        )
+
+        # Defaults stay conservative.
+        default_args = finetune.parse_args([])
+        default_kwargs = finetune.build_dataloader_kwargs(
+            num_workers=default_args.num_workers,
+            pin_memory=default_args.pin_memory,
+            prefetch_factor=default_args.prefetch_factor,
+            persistent_workers=default_args.persistent_workers,
+        )
+        self.assertEqual(default_kwargs, {"num_workers": 0, "pin_memory": False})
     
     def test_prediction_assets_finetune_dataloader_signature(self):
         """Test that the OccCANINE.finetune method accepts DataLoader parameters."""
@@ -79,6 +109,8 @@ class TestDataLoaderArgParsing(unittest.TestCase):
                          "finetune method should accept pin_memory parameter")
             self.assertIn("persistent_workers: bool = False", content,
                          "finetune method should accept persistent_workers parameter")
+            self.assertIn("drop_bad_labels: bool = False", content,
+                         "finetune method should default drop_bad_labels to False (no silent drops)")
             
             # Check that they're mentioned in the docstring
             self.assertIn("prefetch_factor", content,

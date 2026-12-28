@@ -57,24 +57,93 @@ class TestFinetuneArgParsing(unittest.TestCase):
             self.assertIn("all_codes_col=args.all_codes_col", content,
                          "finetune.py should pass all_codes_col to prepare_data")
     
-    def test_finetune_with_wrapper_args(self):
-        """Test that finetune_with_wrapper.py accepts --num-workers and --use-amp arguments."""
-        finetune_wrapper_path = os.path.join(os.path.dirname(__file__), '..', 'finetune_with_wrapper.py')
-        self.assertTrue(os.path.exists(finetune_wrapper_path), 
-                       "finetune_with_wrapper.py should exist")
-        
-        with open(finetune_wrapper_path, 'r') as f:
+    def test_finetune_cli_parse_args_behavior(self):
+        """Test real CLI argument parsing behavior on the supported finetune.py entrypoint."""
+        import finetune
+
+        # Legacy default parsing keeps backward-compatible flags and defaults.
+        legacy_args = finetune.parse_args([
+            "--num-workers", "4",
+            "--use-amp",
+            "--all-codes-file", "scheme.csv",
+            "--all-codes-col", "label",
+        ])
+        self.assertEqual(legacy_args.num_workers, 4)
+        self.assertTrue(legacy_args.use_amp)
+        self.assertEqual(legacy_args.all_codes_file, "scheme.csv")
+        self.assertEqual(legacy_args.all_codes_col, "label")
+        self.assertEqual(legacy_args.loss_objective, "legacy_order_invariant")
+        self.assertFalse(legacy_args.eval_free_decoding)
+
+        # PST2 v2 profile defaults and contract enforcement.
+        v2_args = finetune.parse_args([
+            "--input-profile", "pst2_v2",
+            "--num-workers", "8",
+            "--use-amp",
+            "--all-codes-file", "pst2_scheme.csv",
+            "--all-codes-col", "label",
+            "--pst2-lookup", "PST2_Code_Lookup.json",
+            "--expected-lookup-sha256", "7710e99b923cc9e612b5a7f2a835b22a7eb7678eb51c1e795950ee7c62ca953d",
+            "--resume-mode", "auto",
+        ])
+        self.assertEqual(v2_args.input_profile, "pst2_v2")
+        self.assertEqual(v2_args.block_size, 9)
+        self.assertEqual(v2_args.loss_objective, "canonical_pst2")
+        self.assertEqual(v2_args.sampler_mode, "joint_stratified")
+        self.assertEqual(v2_args.sampler_phase, "multi_target_quota")
+        self.assertEqual(v2_args.augmentation_mode, "clean_baseline")
+        self.assertTrue(v2_args.eval_free_decoding)
+        self.assertTrue(v2_args.enforce_min_multi_target_quota)
+        self.assertAlmostEqual(v2_args.min_multi_target_quota, 0.9)
+        self.assertAlmostEqual(v2_args.min_double_ratio, 0.9)
+        # Without explicit baseline JSON or full pre-trained checkpoint, do not measure random step-0
+        # decoder metrics as a hard non-regression baseline.
+        self.assertFalse(v2_args.measure_baseline_before_train)
+        self.assertFalse(v2_args.require_measured_baseline)
+        # Negative pool stays strictly opt-in by default.
+        self.assertIsNone(v2_args.negative_pool_dir)
+        self.assertEqual(v2_args.max_negative_share, 0.0)
+        self.assertEqual(v2_args.max_synthetic_negative_share, 0.0)
+
+        # Explicit --baseline-metrics-json enables required measured baseline without step-0 eval.
+        v2_with_base = finetune.parse_args([
+            "--input-profile", "pst2_v2",
+            "--baseline-metrics-json", "baseline_val_metrics.json",
+        ])
+        self.assertTrue(v2_with_base.require_measured_baseline)
+        self.assertFalse(v2_with_base.measure_baseline_before_train)
+
+        # Full pre-trained checkpoint (without --only-encoder) enables step-0 baseline measurement.
+        v2_full_init = finetune.parse_args([
+            "--input-profile", "pst2_v2",
+            "--initial-checkpoint", "full_v2.bin",
+            "--resume-mode", "init",
+        ])
+        self.assertTrue(v2_full_init.require_measured_baseline)
+        self.assertTrue(v2_full_init.measure_baseline_before_train)
+
+        # Disallowed legacy shortcuts & sub-0.90 quotas under pst2_v2 fail explicitly.
+        with self.assertRaises(ValueError):
+            finetune.parse_args(["--input-profile", "pst2_v2", "--all-codes-file", "scheme.csv"])
+        with self.assertRaises(ValueError):
+            finetune.parse_args(["--input-profile", "pst2_v2", "--drop-bad-labels"])
+        with self.assertRaises(ValueError):
+            finetune.parse_args(["--input-profile", "pst2_v2", "--min-double-ratio", "0.5"])
+        with self.assertRaises(ValueError):
+            finetune.parse_args(["--input-profile", "pst2_v2", "--min-multi-target-quota", "0.8"])
+        with self.assertRaises(ValueError):
+            finetune.parse_args(["--input-profile", "pst2_v2", "--no-enforce-min-multi-target-quota"])
+        with self.assertRaises(ValueError):
+            finetune.parse_args(["--input-profile", "pst2_v2", "--augmentation-mode", "legacy"])
+
+    def test_finetune_2_forwarding_shim(self):
+        """Test that retained cluster compatibility shim finetune-2.py delegates to finetune.main."""
+        shim_path = os.path.join(os.path.dirname(__file__), '..', 'finetune-2.py')
+        self.assertTrue(os.path.exists(shim_path), "finetune-2.py compatibility shim should exist")
+        with open(shim_path, 'r', encoding='utf-8') as f:
             content = f.read()
-            # Check that the arguments are defined
-            self.assertIn("--num-workers", content, 
-                         "finetune_with_wrapper.py should have --num-workers argument")
-            self.assertIn("--use-amp", content, 
-                         "finetune_with_wrapper.py should have --use-amp argument")
-            # Check that they're passed to wrapper.finetune()
-            self.assertIn("num_workers=args.num_workers", content,
-                         "finetune_with_wrapper.py should pass num_workers to wrapper.finetune()")
-            self.assertIn("use_amp=args.use_amp", content,
-                         "finetune_with_wrapper.py should pass use_amp to wrapper.finetune()")
+        self.assertIn("from finetune import main", content)
+        self.assertIn("main()", content)
     
     def test_seq2seq_mixer_engine_imports(self):
         """Test that seq2seq_mixer_engine.py imports AMP components."""

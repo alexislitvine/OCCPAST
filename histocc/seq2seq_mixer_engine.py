@@ -1,33 +1,111 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+import hashlib
+import json
 import os
+from pathlib import Path
 import signal
 import time
 import statistics
 import random
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from collections import Counter
 from dataclasses import dataclass
 
-import torch
-import torch.distributed as dist
-from torch.amp import autocast, GradScaler
-from tqdm import tqdm
+try:
+    import torch
+    import torch.distributed as dist
+    from torch.amp import autocast, GradScaler
+    from torch import nn
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover - pure-Python environments without torch
+    torch = None  # type: ignore[assignment]
+    dist = None  # type: ignore[assignment]
+    autocast = None  # type: ignore[assignment]
+    GradScaler = Any  # type: ignore[misc,assignment]
+    nn = None  # type: ignore[assignment]
+    _HAS_TORCH = False
 
-from torch import nn
-from sklearn.metrics import accuracy_score
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover - optional dependency
+    class _TqdmFallback:
+        def __init__(self, iterable=None, **kwargs):
+            self._iterable = iterable if iterable is not None else []
+
+        def __iter__(self):
+            return iter(self._iterable)
+
+        @staticmethod
+        def write(msg: str) -> None:
+            print(msg)
+
+    tqdm = _TqdmFallback  # type: ignore[assignment]
+
+try:
+    from sklearn.metrics import accuracy_score
+except ImportError:  # pragma: no cover - optional dependency
+    accuracy_score = None  # type: ignore[assignment]
 
 from .formatter import BOS_IDX, EOS_IDX, PAD_IDX, SEP_IDX
+from .input_profiles import PST2_V2_PROFILE, InputProfile, get_input_profile
 from .utils import (
-    create_mask,
     Averager,
     order_invariant_accuracy,
     update_summary,
 )
-from .utils.masking import generate_square_subsequent_mask
+from .utils.io import (
+    atomic_torch_save,
+    atomic_write_json,
+    extract_inference_state_dict,
+    save_inference_artifact,
+)
+from .eval_metrics import (
+    DistributedMetricAccumulator,
+    EvalRecord,
+    all_reduce_language_metric_tensors,
+    check_distributed_errors,
+)
+from .evaluation_runner import (
+    CheckpointPromotionDecision,
+    CollapseGateResult,
+    EvaluationReport,
+    FlatHeadMetricAccumulator,
+    FrozenValidationPanel,
+    MultiTargetCollapseGateConfig,
+    TeacherForcedDiagnosticAccumulator,
+    evaluate_checkpoint_promotion,
+    evaluate_multi_target_collapse_gate,
+    load_baseline_metrics_json,
+    preserve_model_training_mode,
+    run_free_decoding_evaluation,
+    select_best_checkpoint,
+    select_frozen_validation_panel,
+)
+from .samplers import (
+    JointStratifiedBatchSampler,
+    MIN_MULTI_TARGET_DRAW_QUOTA,
+    MultiTargetQuotaError,
+)
 from .model_assets import Seq2SeqMixerOccCANINE
-from .loss import LossMixer
-from .utils.decoder import mixer_greedy_decode
+from .utils.decoder import ConstrainedSetDecoder, CompiledPrefixTable, mixer_greedy_decode
 from .target_cleaning import clean_target_value
+
+if _HAS_TORCH:
+    from .utils.masking import create_mask, generate_square_subsequent_mask
+    from .loss import LossMixer
+    from .loss.mixer import PST2MixerLoss, measure_encoder_grad_contributions
+else:  # pragma: no cover - pure-Python environments without torch
+    create_mask = None  # type: ignore[assignment]
+    generate_square_subsequent_mask = None  # type: ignore[assignment]
+    LossMixer = Any  # type: ignore[misc,assignment]
+    PST2MixerLoss = Any  # type: ignore[misc,assignment]
+    measure_encoder_grad_contributions = None  # type: ignore[assignment]
+
+_no_grad_decorator = torch.no_grad() if (_HAS_TORCH and torch is not None) else (lambda fn: fn)
 
 
 _LOSS_DIAGNOSTICS_RAN = False
@@ -53,10 +131,20 @@ def _stop_requested() -> bool:
     return _REQUESTED_STOP_SIGNAL is not None
 
 
-def _distributed_stop_requested(device: torch.device) -> bool:
+def _is_dist_initialized() -> bool:
+    return bool(_HAS_TORCH and dist is not None and dist.is_available() and dist.is_initialized())
+
+
+def _get_rank_and_world() -> tuple[int, int]:
+    if _is_dist_initialized():
+        return int(dist.get_rank()), int(dist.get_world_size())
+    return 0, 1
+
+
+def _distributed_stop_requested(device: Any) -> bool:
     global _REQUESTED_STOP_SIGNAL
     requested = 1 if _stop_requested() else 0
-    if dist.is_available() and dist.is_initialized():
+    if _is_dist_initialized():
         flag = torch.tensor(requested, device=device, dtype=torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MAX)
         requested = int(flag.item())
@@ -65,52 +153,980 @@ def _distributed_stop_requested(device: torch.device) -> bool:
     return bool(requested)
 
 
-def ddp_sync_point(tag: str, step: int, device: torch.device) -> None:
-    if not (dist.is_available() and dist.is_initialized()):
+def ddp_sync_point(tag: str, step: int, device: Any) -> None:
+    if not _is_dist_initialized():
         return
     dist.barrier()
 
 
-def ddp_broadcast(tensor: torch.Tensor, tag: str, step: int, device: torch.device) -> torch.Tensor:
-    if not (dist.is_available() and dist.is_initialized()):
+def ddp_broadcast(tensor: Any, tag: str, step: int, device: Any) -> Any:
+    if not _is_dist_initialized():
         return tensor
     dist.broadcast(tensor, src=0)
     return tensor
 
 
+# ---------------------------------------------------------------------------
+# Package E: Unified Gradient Accumulation, AMP Step Guard & DDP Sync Helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GradAccumWindowState:
+    """Tracks microbatches and examples inside an active gradient accumulation window."""
+
+    target_grad_accum_steps: int = 1
+    microbatches_in_window: int = 0
+    examples_in_window: int = 0
+
+    def record_microbatch(self, num_examples: int) -> None:
+        self.microbatches_in_window += 1
+        self.examples_in_window += int(num_examples)
+
+    def reset(self, *, target_grad_accum_steps: int | None = None) -> None:
+        if target_grad_accum_steps is not None:
+            self.target_grad_accum_steps = int(target_grad_accum_steps)
+        self.microbatches_in_window = 0
+        self.examples_in_window = 0
+
+    @property
+    def is_ready(self) -> bool:
+        return self.microbatches_in_window >= self.target_grad_accum_steps
+
+    @property
+    def has_pending(self) -> bool:
+        return self.microbatches_in_window > 0
+
+
+@dataclass(frozen=True)
+class GradAccumUpdateResult:
+    """Outcome of one unified full or partial gradient-accumulation optimizer update."""
+
+    step_taken: bool
+    amp_step_skipped: bool
+    microbatches_in_window: int
+    examples_in_window: int
+    grad_rescale_factor: float
+    prev_scaler_scale: float | None
+    new_scaler_scale: float | None
+    new_step: int
+    scheduler_stepped: bool
+
+
+def compute_partial_window_grad_rescale(
+    actual_microbatches: int,
+    target_grad_accum_steps: int,
+    *,
+    loss_divisor: float | None = None,
+    actual_examples: int | None = None,
+    normalize_by_examples: bool = False,
+) -> float:
+    """Compute exact gradient rescale factor for full or partial accumulation windows.
+
+    - Standard mode (``normalize_by_examples=False``): each microbatch backward divided
+      its mean loss by ``loss_divisor`` (default ``target_grad_accum_steps``). For a
+      full window ``actual_microbatches == loss_divisor`` this returns ``1.0``. For a
+      partial window (e.g., 2 of 4 microbatches at epoch end) this returns
+      ``loss_divisor / actual_microbatches`` (``2.0``) so the accumulated gradient equals
+      the exact unweighted mean over the ``actual_microbatches`` in the window.
+    - Example-weighted mode (``normalize_by_examples=True``): each microbatch backward
+      accumulated sum-of-example gradients scaled by ``1 / loss_divisor``; rescaling by
+      ``loss_divisor / actual_examples`` yields the exact per-example mean gradient.
+    """
+    if actual_microbatches <= 0:
+        return 0.0
+    divisor = float(target_grad_accum_steps if loss_divisor is None else loss_divisor)
+    if divisor <= 0.0:
+        raise ValueError(f"loss_divisor must be > 0, got {divisor}.")
+    if normalize_by_examples:
+        if actual_examples is None or actual_examples <= 0:
+            return 0.0
+        return divisor / float(actual_examples)
+    return divisor / float(actual_microbatches)
+
+
+def grad_sync_context(model: Any, *, should_sync: bool) -> Any:
+    """Skip redundant DDP all-reduce on intermediate microbatches via ``model.no_sync()``."""
+    if should_sync:
+        return nullcontext()
+    no_sync_fn = getattr(model, "no_sync", None)
+    if callable(no_sync_fn):
+        return no_sync_fn()
+    return nullcontext()
+
+
+def _rescale_model_gradients(model: Any, factor: float) -> None:
+    if abs(factor - 1.0) <= 1e-12:
+        return
+    params_fn = getattr(model, "parameters", None)
+    if not callable(params_fn):
+        return
+    for param in params_fn():
+        grad = getattr(param, "grad", None)
+        if grad is None:
+            continue
+        if _HAS_TORCH and torch is not None and isinstance(grad, torch.Tensor):
+            grad.mul_(factor)
+        elif isinstance(grad, np.ndarray):
+            grad *= factor
+        else:
+            param.grad = grad * factor
+
+
+def _zero_optimizer_grad(optimizer: Any) -> None:
+    try:
+        optimizer.zero_grad(set_to_none=True)
+    except TypeError:
+        optimizer.zero_grad()
+
+
+def apply_grad_accum_step(
+    *,
+    model: Any,
+    optimizer: Any,
+    scheduler: Any,
+    current_step: int,
+    actual_microbatches: int,
+    target_grad_accum_steps: int,
+    examples_in_window: int = 0,
+    loss_divisor: float | None = None,
+    normalize_by_examples: bool = False,
+    scaler: Any = None,
+    max_grad_norm: float = 1.0,
+    late_phase_state: dict | None = None,
+    global_micro_step: int = 0,
+    save_dir: str | None = None,
+    log_wandb: bool = False,
+    is_main_process: bool = True,
+) -> GradAccumUpdateResult:
+    """Unified optimizer update helper for BOTH full and partial accumulation windows.
+
+    Guarantees:
+    - Exact normalization of partial accumulation windows by actual microbatches or examples.
+    - When AMP ``GradScaler`` skips an update (detected via scale drop ``new_scale < prev_scale``
+      or explicit ``scaler.last_step_skipped``), ``current_step``, ``scheduler``, and
+      phase counters are NEVER advanced.
+    - Gradients are always cleared after the step attempt.
+    """
+    if actual_microbatches <= 0:
+        return GradAccumUpdateResult(
+            step_taken=False,
+            amp_step_skipped=False,
+            microbatches_in_window=0,
+            examples_in_window=int(examples_in_window),
+            grad_rescale_factor=0.0,
+            prev_scaler_scale=None,
+            new_scaler_scale=None,
+            new_step=int(current_step),
+            scheduler_stepped=False,
+        )
+
+    rescale_factor = compute_partial_window_grad_rescale(
+        actual_microbatches=actual_microbatches,
+        target_grad_accum_steps=target_grad_accum_steps,
+        loss_divisor=loss_divisor,
+        actual_examples=examples_in_window if normalize_by_examples else None,
+        normalize_by_examples=normalize_by_examples,
+    )
+
+    prev_scale: float | None = None
+    new_scale: float | None = None
+    amp_step_skipped = False
+    step_taken = False
+
+    def _clip_grads() -> None:
+        if max_grad_norm is None or max_grad_norm <= 0:
+            return
+        if _HAS_TORCH and nn is not None and hasattr(model, "parameters"):
+            params = list(model.parameters())
+            if params and all(isinstance(p, torch.Tensor) for p in params):
+                nn.utils.clip_grad_norm_(params, max_norm=max_grad_norm)
+
+    if scaler is not None:
+        if hasattr(scaler, "get_scale"):
+            prev_scale = float(scaler.get_scale())
+        scaler.unscale_(optimizer)
+        _rescale_model_gradients(model, rescale_factor)
+        _clip_grads()
+        scaler.step(optimizer)
+        scaler.update()
+        if hasattr(scaler, "get_scale"):
+            new_scale = float(scaler.get_scale())
+        explicit_skipped = bool(getattr(scaler, "last_step_skipped", False))
+        scale_dropped = (
+            prev_scale is not None
+            and new_scale is not None
+            and new_scale < prev_scale
+        )
+        amp_step_skipped = explicit_skipped or scale_dropped
+        step_taken = not amp_step_skipped
+    else:
+        _rescale_model_gradients(model, rescale_factor)
+        _clip_grads()
+        optimizer.step()
+        step_taken = True
+
+    _zero_optimizer_grad(optimizer)
+
+    new_step = int(current_step)
+    scheduler_stepped = False
+    if step_taken:
+        new_step = int(current_step) + 1
+        if late_phase_state is not None and late_phase_state.get("late_warmup_remaining", 0) > 0:
+            _apply_late_warmup_step(
+                late_phase_state=late_phase_state,
+                optimizer=optimizer,
+                current_step=new_step,
+                save_dir=save_dir,
+                log_wandb=log_wandb,
+            )
+            scheduler_stepped = True
+        elif scheduler is not None:
+            scheduler.step()
+            scheduler_stepped = True
+
+        _apply_step_phase_if_needed(
+            late_phase_state=late_phase_state,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            global_step=new_step,
+            global_micro_step=global_micro_step,
+            save_dir=save_dir,
+            log_wandb=log_wandb,
+            is_main_process=is_main_process,
+        )
+
+    return GradAccumUpdateResult(
+        step_taken=step_taken,
+        amp_step_skipped=amp_step_skipped,
+        microbatches_in_window=int(actual_microbatches),
+        examples_in_window=int(examples_in_window),
+        grad_rescale_factor=float(rescale_factor),
+        prev_scaler_scale=prev_scale,
+        new_scaler_scale=new_scale,
+        new_step=new_step,
+        scheduler_stepped=scheduler_stepped,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Package C3: Distributed Validation Validity Mask Helper
+# ---------------------------------------------------------------------------
+
+
+def compute_distributed_valid_mask(
+    batch_size: int,
+    *,
+    samples_seen_before_batch: int,
+    rank: int = 0,
+    world_size: int = 1,
+    total_dataset_size: int | None = None,
+    explicit_valid_mask: Sequence[bool] | Any | None = None,
+) -> list[bool]:
+    """Compute exact per-row validity mask excluding ``DistributedSampler`` padded duplicates.
+
+    PyTorch ``DistributedSampler(dataset, shuffle=False, drop_last=False)`` assigns
+    global index ``g = rank + local_pos * world_size`` to rank ``rank``. Positions with
+    ``g >= total_dataset_size`` are wrapped padding duplicates and MUST be masked out.
+    """
+    base_mask = [True] * int(batch_size)
+    if explicit_valid_mask is not None:
+        if _HAS_TORCH and torch is not None and isinstance(explicit_valid_mask, torch.Tensor):
+            base_mask = [bool(v) for v in explicit_valid_mask.detach().cpu().tolist()]
+        elif isinstance(explicit_valid_mask, np.ndarray):
+            base_mask = [bool(v) for v in explicit_valid_mask.tolist()]
+        else:
+            base_mask = [bool(v) for v in explicit_valid_mask]
+        if len(base_mask) != int(batch_size):
+            raise ValueError(
+                f"explicit_valid_mask length ({len(base_mask)}) != batch_size ({batch_size})."
+            )
+
+    if total_dataset_size is None or world_size <= 1:
+        return base_mask
+
+    out: list[bool] = []
+    for offset in range(int(batch_size)):
+        local_pos = int(samples_seen_before_batch) + offset
+        global_pos = int(rank) + local_pos * int(world_size)
+        is_real = global_pos < int(total_dataset_size)
+        out.append(bool(base_mask[offset] and is_real))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Package E: Reproducible Atomic Checkpointing & Mid-Epoch Restart Helpers
+# ---------------------------------------------------------------------------
+
+
+def capture_rng_states() -> dict[str, Any]:
+    """Capture Python, NumPy, and (when installed) PyTorch CPU/CUDA RNG states."""
+    np_state = np.random.get_state()
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": (
+            np_state[0],
+            np_state[1].copy(),
+            int(np_state[2]),
+            int(np_state[3]),
+            float(np_state[4]),
+        ),
+    }
+    if _HAS_TORCH and torch is not None:
+        state["torch_cpu"] = torch.get_rng_state().clone()
+        if torch.cuda.is_available():
+            try:
+                state["torch_cuda"] = torch.cuda.get_rng_state().clone()
+            except Exception:
+                state["torch_cuda"] = None
+    return state
+
+
+def restore_rng_states(rng_state: Mapping[str, Any] | None) -> None:
+    """Restore Python, NumPy, and (when present) PyTorch CPU/CUDA RNG states."""
+    if not rng_state:
+        return
+    if "python" in rng_state and rng_state["python"] is not None:
+        random.setstate(rng_state["python"])
+    if "numpy" in rng_state and rng_state["numpy"] is not None:
+        np_st = rng_state["numpy"]
+        np.random.set_state(
+            (np_st[0], np.asarray(np_st[1], dtype=np.uint32), int(np_st[2]), int(np_st[3]), float(np_st[4]))
+        )
+    if _HAS_TORCH and torch is not None:
+        cpu_st = rng_state.get("torch_cpu")
+        if cpu_st is not None:
+            if not isinstance(cpu_st, torch.Tensor):
+                cpu_st = torch.tensor(cpu_st, dtype=torch.uint8)
+            torch.set_rng_state(cpu_st.to(dtype=torch.uint8, device="cpu"))
+        cuda_st = rng_state.get("torch_cuda")
+        if cuda_st is not None and torch.cuda.is_available():
+            try:
+                if not isinstance(cuda_st, torch.Tensor):
+                    cuda_st = torch.tensor(cuda_st, dtype=torch.uint8)
+                torch.cuda.set_rng_state(cuda_st.to(dtype=torch.uint8, device="cpu"))
+            except Exception:
+                pass
+
+
+def _gather_per_rank_rng_states() -> dict[str, Any]:
+    local_state = capture_rng_states()
+    rank, world_size = _get_rank_and_world()
+    if world_size <= 1 or not _is_dist_initialized():
+        return {f"rank_{rank}": local_state}
+    gathered: list[Any] = [None] * world_size
+    dist.all_gather_object(gathered, local_state)
+    return {f"rank_{r}": gathered[r] for r in range(world_size)}
+
+
+def _serialize_schedule_state(late_phase_state: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if late_phase_state is None:
+        return None
+    keys = (
+        "enabled",
+        "pending_switch",
+        "grad_accum_steps",
+        "late_grad_accum",
+        "late_lr_mult",
+        "late_warmup_steps",
+        "late_warmup_total",
+        "late_warmup_remaining",
+        "late_warmup_step",
+        "late_warmup_target_lrs",
+        "gate_metric_history",
+        "active_phase_index",
+        "has_step_schedule",
+        "batch_size",
+        "world_size",
+        "training_schedule",
+    )
+    out: dict[str, Any] = {}
+    for k in keys:
+        if k in late_phase_state:
+            val = late_phase_state[k]
+            if isinstance(val, list):
+                out[k] = list(val)
+            else:
+                out[k] = val
+    return out
+
+
+def _extract_sampler_state(
+    train_sampler: Any,
+    *,
+    epoch: int = 0,
+    sampler_cursor: int = 0,
+) -> dict[str, Any]:
+    if train_sampler is not None and hasattr(train_sampler, "state_dict") and callable(train_sampler.state_dict):
+        sd = dict(train_sampler.state_dict())
+        sd.setdefault("epoch", int(epoch))
+        sd.setdefault("cursor", int(sampler_cursor))
+        return sd
+    return {
+        "epoch": int(getattr(train_sampler, "epoch", epoch)),
+        "cursor": int(sampler_cursor),
+    }
+
+
+def _canonical_baseline_metrics_sha256(metrics: Mapping[str, Any]) -> str:
+    clean = {k: v for k, v in metrics.items() if k != "baseline_provenance"}
+    payload = json.dumps(clean, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def resolve_baseline_collapse_gate(
+    collapse_gate: MultiTargetCollapseGateConfig | None,
+    *,
+    baseline_metrics: Mapping[str, Any] | None = None,
+    baseline_metrics_path: str | os.PathLike | None = None,
+    save_dir: str | os.PathLike | None = None,
+    current_step: int = 0,
+    measure_baseline_before_train: bool = False,
+    decoder_is_random_init: bool = False,
+    init_kind: str | None = None,
+    resume_checkpoint_state: Mapping[str, Any] | None = None,
+    measure_baseline_fn: Callable[[], Mapping[str, Any]] | None = None,
+    is_main_process: bool = True,
+    input_profile: str | InputProfile | None = None,
+) -> tuple[MultiTargetCollapseGateConfig | None, dict[str, Any]]:
+    """Resolve the multi-occupation collapse & baseline non-regression gate safely across fresh/resume runs.
+
+    Guarantees:
+    1. Explicit ``baseline_metrics`` are always enforced and persisted to
+       ``save_dir/baseline_val_metrics.json`` with provenance so future resumes reload them.
+    2. On resume (``current_step > 0``) without an explicit baseline path, reloads
+       persisted ``save_dir/baseline_val_metrics.json`` (verifying its digest against
+       checkpoint ``baseline_provenance`` when recorded), or preserves ``static_floor_only``
+       when the checkpoint explicitly recorded a scratch/encoder-only run without a hard
+       non-regression baseline.
+    3. When starting fresh from scratch or an encoder-only warm start
+       (``decoder_is_random_init=True``) without an explicit baseline, NEVER runs step-0
+       evaluation to set random decoder metrics as a hard non-regression baseline; preserves
+       meaningful static minimum multi-occupation collapse floors instead.
+    4. When starting fresh from a full pre-trained checkpoint (``decoder_is_random_init=False``)
+       with ``measure_baseline_before_train=True`` and ``measure_baseline_fn`` provided,
+       measures step-0 natural validation, persists ``baseline_val_metrics.json``, and
+       enforces non-regression against it.
+    """
+    is_pst2_v2 = (
+        input_profile is not None and get_input_profile(input_profile).name == PST2_V2_PROFILE
+    )
+    resolved_gate = (
+        collapse_gate
+        if collapse_gate is not None
+        else (MultiTargetCollapseGateConfig(require_measured_baseline=False) if is_pst2_v2 else None)
+    )
+    persisted_file = (
+        Path(save_dir) / "baseline_val_metrics.json" if save_dir is not None else None
+    )
+    step_int = int(current_step)
+    eff_init_kind = (
+        str(init_kind)
+        if init_kind
+        else ("resume" if step_int > 0 else ("scratch" if decoder_is_random_init else "full_checkpoint"))
+    )
+
+    # Case 1: Explicit measured baseline supplied (fresh OR resumed).
+    if baseline_metrics is not None:
+        clean_metrics = {k: v for k, v in baseline_metrics.items() if k != "baseline_provenance"}
+        metrics_sha = _canonical_baseline_metrics_sha256(clean_metrics)
+        provenance: dict[str, Any] = {
+            "mode": "explicit_json",
+            "source_path": str(baseline_metrics_path) if baseline_metrics_path is not None else None,
+            "persisted_path": str(persisted_file) if persisted_file is not None else None,
+            "metrics_sha256": metrics_sha,
+            "init_kind": eff_init_kind,
+            "decoder_is_random_init": bool(decoder_is_random_init),
+            "step": clean_metrics.get("step"),
+            "enforces_non_regression": True,
+            "require_measured_baseline": True,
+        }
+        if persisted_file is not None and is_main_process:
+            atomic_write_json(
+                {**clean_metrics, "baseline_provenance": provenance},
+                persisted_file,
+            )
+        resolved_gate = (
+            resolved_gate.with_baseline(clean_metrics, require_measured_baseline=True)
+            if resolved_gate is not None
+            else MultiTargetCollapseGateConfig(
+                baseline_metrics=clean_metrics,
+                require_measured_baseline=True,
+            )
+        )
+        return resolved_gate, provenance
+
+    # Case 2: Resume (current_step > 0) without an explicit baseline path.
+    if step_int > 0:
+        ckpt_prov = (
+            resume_checkpoint_state.get("baseline_provenance")
+            if isinstance(resume_checkpoint_state, Mapping)
+            and isinstance(resume_checkpoint_state.get("baseline_provenance"), Mapping)
+            else None
+        )
+        if persisted_file is not None and persisted_file.is_file():
+            loaded = load_baseline_metrics_json(persisted_file)
+            file_prov = (
+                loaded.get("baseline_provenance")
+                if isinstance(loaded.get("baseline_provenance"), Mapping)
+                else {}
+            )
+            is_non_gating_random = (
+                file_prov.get("enforces_non_regression") is False
+                or (
+                    bool(file_prov.get("decoder_is_random_init", False))
+                    and file_prov.get("mode") in {"static_floor_only", "diagnostic_random_step0"}
+                )
+            )
+            if is_non_gating_random:
+                if resolved_gate is not None:
+                    resolved_gate = resolved_gate.without_baseline(require_measured_baseline=False)
+                provenance = {
+                    "mode": "static_floor_only",
+                    "source_path": None,
+                    "persisted_path": str(persisted_file),
+                    "metrics_sha256": None,
+                    "init_kind": "resume",
+                    "decoder_is_random_init": bool(file_prov.get("decoder_is_random_init", True)),
+                    "step": None,
+                    "enforces_non_regression": False,
+                    "require_measured_baseline": False,
+                    "ignored_random_baseline_file": True,
+                }
+                return resolved_gate, provenance
+
+            actual_sha = _canonical_baseline_metrics_sha256(loaded)
+            expected_sha = ckpt_prov.get("metrics_sha256") if ckpt_prov is not None else None
+            if expected_sha and actual_sha != str(expected_sha).strip().lower():
+                raise ValueError(
+                    f"Persisted baseline metrics at {persisted_file} do not match checkpoint "
+                    f"baseline_provenance metrics_sha256 (expected {str(expected_sha).strip().lower()}, "
+                    f"got {actual_sha}). Pass --baseline-metrics-json explicitly or restore the matching file."
+                )
+            clean_loaded = {k: v for k, v in loaded.items() if k != "baseline_provenance"}
+            resolved_gate = (
+                resolved_gate.with_baseline(clean_loaded, require_measured_baseline=True)
+                if resolved_gate is not None
+                else MultiTargetCollapseGateConfig(
+                    baseline_metrics=clean_loaded,
+                    require_measured_baseline=True,
+                )
+            )
+            provenance = {
+                "mode": "reloaded_persisted",
+                "original_mode": file_prov.get("mode") or (ckpt_prov.get("mode") if ckpt_prov else None),
+                "source_path": str(persisted_file),
+                "persisted_path": str(persisted_file),
+                "metrics_sha256": actual_sha,
+                "init_kind": "resume",
+                "decoder_is_random_init": False,
+                "step": clean_loaded.get("step"),
+                "enforces_non_regression": True,
+                "require_measured_baseline": True,
+            }
+            return resolved_gate, provenance
+
+        # No baseline_val_metrics.json exists on disk on resume.
+        if ckpt_prov is not None and (
+            ckpt_prov.get("mode") == "static_floor_only"
+            or ckpt_prov.get("enforces_non_regression") is False
+        ):
+            if resolved_gate is not None:
+                resolved_gate = resolved_gate.without_baseline(require_measured_baseline=False)
+            provenance = {
+                "mode": "static_floor_only",
+                "source_path": None,
+                "persisted_path": None,
+                "metrics_sha256": None,
+                "init_kind": "resume",
+                "decoder_is_random_init": bool(ckpt_prov.get("decoder_is_random_init", False)),
+                "step": None,
+                "enforces_non_regression": False,
+                "require_measured_baseline": False,
+            }
+            return resolved_gate, provenance
+
+        if ckpt_prov is not None and (
+            ckpt_prov.get("enforces_non_regression") is True
+            or ckpt_prov.get("require_measured_baseline") is True
+        ):
+            if resolved_gate is not None:
+                resolved_gate = resolved_gate.without_baseline(require_measured_baseline=True)
+            else:
+                resolved_gate = MultiTargetCollapseGateConfig(require_measured_baseline=True)
+            provenance = {
+                "mode": "missing_persisted_baseline",
+                "source_path": ckpt_prov.get("source_path"),
+                "persisted_path": str(persisted_file) if persisted_file is not None else None,
+                "metrics_sha256": ckpt_prov.get("metrics_sha256"),
+                "init_kind": "resume",
+                "decoder_is_random_init": False,
+                "step": ckpt_prov.get("step"),
+                "enforces_non_regression": True,
+                "require_measured_baseline": True,
+                "missing_persisted_baseline": True,
+            }
+            return resolved_gate, provenance
+
+        req_base = bool(resolved_gate.require_measured_baseline) if resolved_gate is not None else False
+        provenance = {
+            "mode": "missing_persisted_baseline" if req_base else "static_floor_only",
+            "source_path": None,
+            "persisted_path": str(persisted_file) if persisted_file is not None else None,
+            "metrics_sha256": None,
+            "init_kind": "resume",
+            "decoder_is_random_init": False,
+            "step": None,
+            "enforces_non_regression": req_base,
+            "require_measured_baseline": req_base,
+            "missing_persisted_baseline": req_base,
+        }
+        return resolved_gate, provenance
+
+    # Case 3: Fresh run (current_step == 0) without explicit baseline.
+    # NEVER set random step-0 decoder metrics as a hard non-regression baseline!
+    if decoder_is_random_init:
+        req_base = bool(resolved_gate.require_measured_baseline) if resolved_gate is not None else False
+        if resolved_gate is not None and resolved_gate.baseline_metrics is not None:
+            resolved_gate = resolved_gate.without_baseline(require_measured_baseline=req_base)
+        provenance = {
+            "mode": "static_floor_only",
+            "source_path": None,
+            "persisted_path": None,
+            "metrics_sha256": None,
+            "init_kind": eff_init_kind,
+            "decoder_is_random_init": True,
+            "step": None,
+            "enforces_non_regression": False,
+            "require_measured_baseline": req_base,
+            "skipped_random_step0_baseline": bool(measure_baseline_before_train),
+        }
+        return resolved_gate, provenance
+
+    # Case 4: Fresh full-checkpoint warm start -> step-0 eval measures a genuine trained baseline.
+    if measure_baseline_before_train and measure_baseline_fn is not None:
+        measured_raw = dict(measure_baseline_fn())
+        clean_measured = {k: v for k, v in measured_raw.items() if k != "baseline_provenance"}
+        clean_measured.setdefault("step", 0)
+        metrics_sha = _canonical_baseline_metrics_sha256(clean_measured)
+        provenance = {
+            "mode": "measured_full_checkpoint",
+            "source_path": str(persisted_file) if persisted_file is not None else None,
+            "persisted_path": str(persisted_file) if persisted_file is not None else None,
+            "metrics_sha256": metrics_sha,
+            "init_kind": eff_init_kind,
+            "decoder_is_random_init": False,
+            "step": int(clean_measured.get("step", 0)),
+            "enforces_non_regression": True,
+            "require_measured_baseline": True,
+        }
+        if persisted_file is not None and is_main_process:
+            atomic_write_json(
+                {**clean_measured, "baseline_provenance": provenance},
+                persisted_file,
+            )
+        resolved_gate = (
+            resolved_gate.with_baseline(clean_measured, require_measured_baseline=True)
+            if resolved_gate is not None
+            else MultiTargetCollapseGateConfig(
+                baseline_metrics=clean_measured,
+                require_measured_baseline=True,
+            )
+        )
+        return resolved_gate, provenance
+
+    req_base = bool(resolved_gate.require_measured_baseline) if resolved_gate is not None else False
+    provenance = {
+        "mode": "static_floor_only",
+        "source_path": None,
+        "persisted_path": None,
+        "metrics_sha256": None,
+        "init_kind": eff_init_kind,
+        "decoder_is_random_init": False,
+        "step": None,
+        "enforces_non_regression": False,
+        "require_measured_baseline": req_base,
+    }
+    return resolved_gate, provenance
+
+
+def build_training_checkpoint_state(
+    *,
+    model: Any,
+    optimizer: Any,
+    scheduler: Any,
+    current_step: int,
+    dataset_map_code_label: Mapping[str, int] | None = None,
+    global_micro_step: int | None = None,
+    epoch: int = 0,
+    scaler: Any = None,
+    train_sampler: Any = None,
+    sampler_cursor: int = 0,
+    rng_states: Mapping[str, Any] | None = None,
+    split_fingerprint: str | None = None,
+    late_phase_state: Mapping[str, Any] | None = None,
+    artifact_manifest: Any = None,
+    best_val_metric: float | None = None,
+    best_val_step: int | None = None,
+    baseline_provenance: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble full resumable training checkpoint payload (Package E)."""
+    model_to_save = getattr(model, "module", model)
+    manifest_payload = (
+        artifact_manifest.to_dict()
+        if (artifact_manifest is not None and hasattr(artifact_manifest, "to_dict"))
+        else artifact_manifest
+    )
+    return {
+        "model": model_to_save.state_dict() if model_to_save is not None else None,
+        "optimizer": optimizer.state_dict() if optimizer is not None else None,
+        "scheduler": scheduler.state_dict() if scheduler is not None else None,
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "step": int(current_step),
+        "global_step": int(current_step),
+        "global_micro_step": int(global_micro_step) if global_micro_step is not None else None,
+        "epoch": int(epoch),
+        "sampler_state": _extract_sampler_state(
+            train_sampler,
+            epoch=epoch,
+            sampler_cursor=sampler_cursor,
+        ),
+        "rng_states": dict(rng_states) if rng_states is not None else _gather_per_rank_rng_states(),
+        "split_fingerprint": split_fingerprint,
+        "active_schedule_state": _serialize_schedule_state(late_phase_state),
+        "artifact_manifest": manifest_payload,
+        "key": dict(dataset_map_code_label) if dataset_map_code_label is not None else None,
+        "best_val_metric": best_val_metric,
+        "best_val_step": best_val_step,
+        "baseline_provenance": dict(baseline_provenance) if baseline_provenance is not None else None,
+    }
+
+
+def restore_training_checkpoint_state(
+    checkpoint: Mapping[str, Any],
+    *,
+    model: Any = None,
+    optimizer: Any = None,
+    scheduler: Any = None,
+    scaler: Any = None,
+    train_sampler: Any = None,
+    late_phase_state: dict[str, Any] | None = None,
+    expected_split_fingerprint: str | None = None,
+    rank: int = 0,
+    restore_rng: bool = True,
+) -> dict[str, Any]:
+    """Restore full mid-epoch resumable state from a checkpoint dict.
+
+    Validates ``split_fingerprint`` when both expected and checkpoint fingerprints
+    are present, restores model/optimizer/scheduler/scaler/sampler/schedule/RNG state,
+    and returns restored counters + mid-epoch metadata.
+    """
+    ckpt_fp = checkpoint.get("split_fingerprint")
+    if (
+        expected_split_fingerprint is not None
+        and ckpt_fp is not None
+        and str(ckpt_fp) != str(expected_split_fingerprint)
+    ):
+        raise ValueError(
+            f"Checkpoint split_fingerprint {ckpt_fp!r} does not match expected "
+            f"{expected_split_fingerprint!r}. Refusing to resume across mismatched splits."
+        )
+
+    if model is not None and checkpoint.get("model") is not None:
+        target_model = getattr(model, "module", model)
+        raw_sd = checkpoint["model"]
+        clean_sd = {
+            (k[len("module."):] if isinstance(k, str) and k.startswith("module.") else k): v
+            for k, v in raw_sd.items()
+        }
+        target_model.load_state_dict(clean_sd)
+
+    if optimizer is not None and checkpoint.get("optimizer") is not None:
+        optimizer.load_state_dict(checkpoint["optimizer"])
+
+    if scheduler is not None and checkpoint.get("scheduler") is not None:
+        scheduler.load_state_dict(checkpoint["scheduler"])
+
+    if scaler is not None:
+        scaler_sd = checkpoint.get("scaler", checkpoint.get("grad_scaler"))
+        if scaler_sd is not None:
+            scaler.load_state_dict(scaler_sd)
+
+    sampler_state = checkpoint.get("sampler_state")
+    sampler_cursor = 0
+    if isinstance(sampler_state, Mapping):
+        sampler_cursor = int(sampler_state.get("cursor", 0))
+        if train_sampler is not None:
+            if hasattr(train_sampler, "load_state_dict") and callable(train_sampler.load_state_dict):
+                train_sampler.load_state_dict(sampler_state)
+            elif hasattr(train_sampler, "set_epoch") and "epoch" in sampler_state:
+                train_sampler.set_epoch(int(sampler_state["epoch"]))
+
+    sched_state = checkpoint.get("active_schedule_state")
+    if late_phase_state is not None and isinstance(sched_state, Mapping):
+        for k in (
+            "enabled",
+            "pending_switch",
+            "grad_accum_steps",
+            "late_warmup_total",
+            "late_warmup_remaining",
+            "late_warmup_step",
+            "late_warmup_target_lrs",
+            "gate_metric_history",
+            "active_phase_index",
+        ):
+            if k in sched_state:
+                val = sched_state[k]
+                late_phase_state[k] = list(val) if isinstance(val, list) else val
+
+    if restore_rng:
+        rng_states = checkpoint.get("rng_states")
+        if isinstance(rng_states, Mapping):
+            rank_key = f"rank_{int(rank)}"
+            selected_rng = rng_states.get(rank_key)
+            if selected_rng is None:
+                selected_rng = rng_states.get("rank_0", rng_states if "python" in rng_states else None)
+            restore_rng_states(selected_rng)
+
+    step = int(checkpoint.get("step", checkpoint.get("global_step", 0)))
+    micro_step = checkpoint.get("global_micro_step")
+    epoch = int(checkpoint.get("epoch", 0))
+    if isinstance(sampler_state, Mapping) and "epoch" in sampler_state:
+        epoch = int(sampler_state["epoch"])
+
+    bp = checkpoint.get("baseline_provenance")
+    return {
+        "step": step,
+        "global_micro_step": int(micro_step) if micro_step is not None else None,
+        "epoch": epoch,
+        "sampler_state": dict(sampler_state) if isinstance(sampler_state, Mapping) else None,
+        "sampler_cursor": sampler_cursor,
+        "resumed_mid_epoch": sampler_cursor > 0,
+        "split_fingerprint": ckpt_fp,
+        "best_val_metric": checkpoint.get("best_val_metric"),
+        "best_val_step": checkpoint.get("best_val_step"),
+        "baseline_provenance": dict(bp) if isinstance(bp, Mapping) else None,
+    }
+
+
 def _save_model_checkpoint(
         model: Seq2SeqMixerOccCANINE,
-        optimizer: torch.optim.Optimizer,
-        scheduler: torch.optim.lr_scheduler.LRScheduler,
+        optimizer: Any,
+        scheduler: Any,
         current_step: int,
         save_dir: str,
         dataset_map_code_label: dict,
         global_micro_step: int | None = None,
+        *,
+        epoch: int = 0,
+        scaler: Any = None,
+        train_sampler: Any = None,
+        sampler_cursor: int = 0,
+        rng_states: Mapping[str, Any] | None = None,
+        split_fingerprint: str | None = None,
+        late_phase_state: Mapping[str, Any] | None = None,
+        artifact_manifest: Any = None,
+        best_val_metric: float | None = None,
+        best_val_step: int | None = None,
+        baseline_provenance: Mapping[str, Any] | None = None,
+        write_step_file: bool = True,
+        filename: str = "last.bin",
         ) -> None:
-    """Helper function to save model checkpoint.
-    
-    Args:
-        model: The model to save (will be unwrapped if DDP)
-        optimizer: The optimizer state to save
-        scheduler: The scheduler state to save
-        current_step: Current training step
-        save_dir: Directory to save checkpoints
-        dataset_map_code_label: Dataset label mapping
-    """
-    # Unwrap DDP model if needed
-    model_to_save = getattr(model, 'module', model)
-    
-    states = {
-        'model': model_to_save.state_dict(),
-        'optimizer': optimizer.state_dict(),
-        'scheduler': scheduler.state_dict(),
-        'step': current_step,
-        'global_step': current_step,
-        'global_micro_step': global_micro_step,
-        'key': dataset_map_code_label,
-    }
-    torch.save(states, os.path.join(save_dir, f'{current_step}.bin'))
-    torch.save(states, os.path.join(save_dir, 'last.bin'))
+    """Atomically save full resumable training checkpoint via ``atomic_torch_save``."""
+    states = build_training_checkpoint_state(
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        current_step=current_step,
+        dataset_map_code_label=dataset_map_code_label,
+        global_micro_step=global_micro_step,
+        epoch=epoch,
+        scaler=scaler,
+        train_sampler=train_sampler,
+        sampler_cursor=sampler_cursor,
+        rng_states=rng_states,
+        split_fingerprint=split_fingerprint,
+        late_phase_state=late_phase_state,
+        artifact_manifest=artifact_manifest,
+        best_val_metric=best_val_metric,
+        best_val_step=best_val_step,
+        baseline_provenance=baseline_provenance,
+    )
+    if write_step_file:
+        atomic_torch_save(states, os.path.join(save_dir, f'{current_step}.bin'))
+    atomic_torch_save(states, os.path.join(save_dir, filename))
+    if artifact_manifest is not None:
+        manifest_dict = (
+            artifact_manifest.to_dict()
+            if hasattr(artifact_manifest, "to_dict")
+            else dict(artifact_manifest)
+        )
+        atomic_write_json(manifest_dict, os.path.join(save_dir, "artifact_manifest.json"))
+
+
+def _save_best_val_checkpoint(
+        model: Any,
+        optimizer: Any,
+        scheduler: Any,
+        current_step: int,
+        save_dir: str,
+        dataset_map_code_label: dict,
+        global_micro_step: int | None = None,
+        *,
+        epoch: int = 0,
+        scaler: Any = None,
+        train_sampler: Any = None,
+        sampler_cursor: int = 0,
+        rng_states: Mapping[str, Any] | None = None,
+        split_fingerprint: str | None = None,
+        late_phase_state: Mapping[str, Any] | None = None,
+        artifact_manifest: Any = None,
+        best_val_metric: float | None = None,
+        best_val_step: int | None = None,
+        baseline_provenance: Mapping[str, Any] | None = None,
+        ) -> None:
+    """Atomically save ``best_val.bin`` separately from ``last.bin`` + lightweight inference artifact."""
+    _save_model_checkpoint(
+        model=model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        current_step=current_step,
+        save_dir=save_dir,
+        dataset_map_code_label=dataset_map_code_label,
+        global_micro_step=global_micro_step,
+        epoch=epoch,
+        scaler=scaler,
+        train_sampler=train_sampler,
+        sampler_cursor=sampler_cursor,
+        rng_states=rng_states,
+        split_fingerprint=split_fingerprint,
+        late_phase_state=late_phase_state,
+        artifact_manifest=artifact_manifest,
+        best_val_metric=best_val_metric,
+        best_val_step=best_val_step,
+        baseline_provenance=baseline_provenance,
+        write_step_file=False,
+        filename="best_val.bin",
+    )
+    inf_path = os.path.join(save_dir, "inference_weights.bin")
+    if artifact_manifest is not None and hasattr(artifact_manifest, "save"):
+        save_inference_artifact(
+            model,
+            inf_path,
+            manifest=artifact_manifest,
+            save_manifest_sidecar=True,
+        )
+        artifact_manifest.save(os.path.join(save_dir, "artifact_manifest.json"))
+    else:
+        payload = extract_inference_state_dict(
+            model,
+            manifest=artifact_manifest if hasattr(artifact_manifest, "to_dict") else None,
+            include_manifest=artifact_manifest is not None,
+            strip_ddp_prefix=True,
+        )
+        if dataset_map_code_label is not None:
+            payload["key"] = dict(dataset_map_code_label)
+        atomic_torch_save(payload, inf_path)
 
 
 def collate_sampled_items(
@@ -799,13 +1815,178 @@ def _apply_step_phase_if_needed(
         )
 
 
+def _collect_dataset_known_languages(dataset: Any) -> list[str]:
+    """Extract sorted known language tags from dataset for common cross-rank ordering."""
+    langs: set[str] = set()
+    store = getattr(dataset, "store", None)
+    if store is not None and hasattr(store, "langs"):
+        langs.update(str(x) for x in store.langs)
+    elif hasattr(dataset, "frame") and dataset.frame is not None:
+        frame = dataset.frame
+        if isinstance(frame, Mapping) and "lang" in frame:
+            langs.update(str(x) for x in frame["lang"])
+        elif hasattr(frame, "columns") and "lang" in frame.columns:
+            col = frame["lang"]
+            vals = col.tolist() if hasattr(col, "tolist") else list(col)
+            langs.update(str(x) for x in vals)
+    elif hasattr(dataset, "records") and dataset.records:
+        for rec in dataset.records:
+            if isinstance(rec, Mapping) and "lang" in rec:
+                langs.add(str(rec["lang"]))
+    return sorted(langs)
+
+
+def _sync_known_languages_across_ranks(local_langs: Sequence[str]) -> list[str]:
+    merged = sorted({str(x) for x in local_langs})
+    if not _is_dist_initialized():
+        return merged
+    world_size = int(dist.get_world_size())
+    gathered: list[Any] = [None] * world_size
+    dist.all_gather_object(gathered, merged)
+    all_langs: set[str] = set()
+    for part in gathered:
+        if part:
+            all_langs.update(str(x) for x in part)
+    return sorted(all_langs)
+
+
+@dataclass
+class GlobalBatchMultiTargetQuotaAuditor:
+    """Measures and enforces >=min_quota multi-target draws on EVERY global optimizer batch & rank (Req 2)."""
+
+    min_quota: float = MIN_MULTI_TARGET_DRAW_QUOTA
+    enforce: bool = True
+    window_local_multi: int = 0
+    window_local_total: int = 0
+    total_steps_checked: int = 0
+    min_observed_global_share: float = 1.0
+    min_observed_local_share: float = 1.0
+    last_step_audit: dict[str, Any] | None = None
+
+    def record_microbatch(
+        self,
+        gold_num_codes: Any,
+        *,
+        occupational_loss_mask: Any = None,
+    ) -> tuple[int, int]:
+        if _HAS_TORCH and torch is not None and torch.is_tensor(gold_num_codes):
+            gnc = gold_num_codes.detach()
+            total = int(gnc.numel())
+            is_multi = gnc >= 2
+            if occupational_loss_mask is not None and torch.is_tensor(occupational_loss_mask):
+                is_multi = is_multi & occupational_loss_mask.detach().bool()
+            multi = int(is_multi.sum().item())
+        else:
+            arr = np.asarray(gold_num_codes, dtype=np.int64).reshape(-1)
+            total = int(arr.size)
+            is_multi_np = arr >= 2
+            if occupational_loss_mask is not None:
+                is_multi_np = is_multi_np & np.asarray(occupational_loss_mask, dtype=bool).reshape(-1)
+            multi = int(np.sum(is_multi_np))
+        self.window_local_multi += multi
+        self.window_local_total += total
+        return multi, total
+
+    def verify_optimizer_step(
+        self,
+        *,
+        global_step: int,
+        phase: str = "base",
+        distributed: bool = False,
+        device: Any = None,
+        rank: int = 0,
+    ) -> dict[str, Any]:
+        local_multi = self.window_local_multi
+        local_total = self.window_local_total
+        global_multi = local_multi
+        global_total = local_total
+
+        if distributed and _is_dist_initialized() and _HAS_TORCH and torch is not None:
+            dev = device if device is not None else torch.device("cpu")
+            counts = torch.tensor([local_multi, local_total], dtype=torch.long, device=dev)
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+            global_multi = int(counts[0].item())
+            global_total = int(counts[1].item())
+
+        local_share = (local_multi / local_total) if local_total > 0 else 0.0
+        global_share = (global_multi / global_total) if global_total > 0 else 0.0
+
+        self.window_local_multi = 0
+        self.window_local_total = 0
+        self.total_steps_checked += 1
+        if global_total > 0:
+            self.min_observed_global_share = min(self.min_observed_global_share, global_share)
+        if local_total > 0:
+            self.min_observed_local_share = min(self.min_observed_local_share, local_share)
+
+        audit = {
+            "global_step": int(global_step),
+            "phase": str(phase),
+            "rank": int(rank),
+            "required_quota": float(self.min_quota),
+            "local_multi": int(local_multi),
+            "local_total": int(local_total),
+            "local_share": float(local_share),
+            "global_multi": int(global_multi),
+            "global_total": int(global_total),
+            "global_share": float(global_share),
+            "quota_met": bool(
+                global_total > 0
+                and global_share >= self.min_quota - 1e-12
+                and (local_total == 0 or local_share >= self.min_quota - 1e-12)
+            ),
+        }
+        self.last_step_audit = audit
+
+        if self.enforce and self.min_quota > 0.0 and not audit["quota_met"]:
+            raise MultiTargetQuotaError(
+                f"Global optimizer step {global_step} (phase={phase!r}, rank={rank}) failed "
+                f"binding >= {self.min_quota:.2f} multi-target draw quota: "
+                f"global_share={global_share:.4f} ({global_multi}/{global_total}), "
+                f"local_share={local_share:.4f} ({local_multi}/{local_total}).",
+                audit=audit,
+            )
+        return audit
+
+
+def _select_eval_score_for_best_ckpt(
+    eval_summary: Mapping[str, Any],
+    primary_metric: str | None = None,
+    *,
+    collapse_gate: MultiTargetCollapseGateConfig | None = None,
+    return_gate_result: bool = False,
+) -> Any:
+    gate_res: CollapseGateResult | None = None
+    if collapse_gate is not None:
+        gate_res = evaluate_multi_target_collapse_gate(eval_summary, collapse_gate)
+        if not gate_res.passed:
+            return (None, gate_res) if return_gate_result else None
+
+    candidates = [primary_metric] if primary_metric else []
+    candidates.extend(
+        [
+            "free_decoding_exact_set_match_end_to_end",
+            "free_decoding_exact_set_match_eligible",
+            "exact_set_match_end_to_end",
+            "seq_acc",
+        ]
+    )
+    for key in candidates:
+        if key and key in eval_summary:
+            val = eval_summary[key]
+            if isinstance(val, (int, float)) and np.isfinite(val):
+                chosen = (key, float(val))
+                return (chosen, gate_res) if return_gate_result else chosen
+    return (None, gate_res) if return_gate_result else None
+
+
 def train_one_epoch(
         model: Seq2SeqMixerOccCANINE,
-        data_loader: torch.utils.data.DataLoader,
-        loss_fn: nn.Module,
-        optimizer: torch.optim.Optimizer,
-        device: torch.device,
-        scheduler: torch.optim.lr_scheduler.LRScheduler,
+        data_loader: Any,
+        loss_fn: Any,
+        optimizer: Any,
+        device: Any,
+        scheduler: Any,
         current_step: int,
         current_micro_step: int = 0,
         total_steps: int | None = None,
@@ -815,7 +1996,7 @@ def train_one_epoch(
         save_interval: int | None = None,
         save_each_epoch: bool = False,
         save_dir: str | None = None,
-        data_loader_eval: torch.utils.data.DataLoader | None = None,
+        data_loader_eval: Any | None = None,
         log_wandb: bool = False,
         distributed: bool = False,
         is_main_process: bool = True,
@@ -836,20 +2017,94 @@ def train_one_epoch(
         loss_debug_every: int = 0,
         balanced_language_sampling: bool = False,
         balanced_language_debug_batches: int = 0,
+        *,
+        train_sampler: Any | None = None,
+        input_profile: str | InputProfile | None = None,
+        bypass_min_double_replacement: bool = False,
+        split_fingerprint: str | None = None,
+        artifact_manifest: Any = None,
+        free_decoder: Any = None,
+        eval_free_decoding: bool = False,
+        eval_teacher_forced_diagnostics: bool = True,
+        frozen_val_panel: FrozenValidationPanel | None = None,
+        full_val_interval: int | None = None,
+        best_val_state: dict[str, Any] | None = None,
+        primary_val_metric: str | None = None,
+        lookup: Any = None,
+        no_signal_policy: Any = None,
+        log_encoder_grad_contributions: bool = False,
+        grad_contrib_log_interval: int = 500,
+        known_eval_languages: Sequence[str] | None = None,
+        eval_code_width: int | None = None,
+        eval_slot_capacity: int | None = None,
+        min_multi_target_quota: float = 0.0,
+        enforce_min_multi_target_quota: bool = False,
+        collapse_gate: MultiTargetCollapseGateConfig | None = None,
+        baseline_provenance: Mapping[str, Any] | None = None,
         ) -> tuple[int, int]:
     model = model.train()
 
+    resolved_profile_name = (
+        get_input_profile(input_profile).name
+        if input_profile is not None
+        else None
+    )
+    active_batch_sampler = getattr(data_loader, "batch_sampler", None)
+    uses_joint_sampler = isinstance(train_sampler, JointStratifiedBatchSampler) or isinstance(
+        active_batch_sampler, JointStratifiedBatchSampler
+    )
+    skip_post_batch_min_double = bool(
+        bypass_min_double_replacement
+        or uses_joint_sampler
+        or resolved_profile_name == PST2_V2_PROFILE
+    )
+    eff_quota_target = float(min_multi_target_quota)
+    eff_enforce_quota = bool(enforce_min_multi_target_quota)
+    if eff_enforce_quota and eff_quota_target < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+        raise MultiTargetQuotaError(
+            f"enforce_min_multi_target_quota=True requires min_multi_target_quota >= "
+            f"{MIN_MULTI_TARGET_DRAW_QUOTA:.2f}; got {eff_quota_target:.4f}.",
+            audit={
+                "reason": "engine_quota_below_minimum",
+                "requested_quota": eff_quota_target,
+                "required_minimum": MIN_MULTI_TARGET_DRAW_QUOTA,
+            },
+        )
+    quota_auditor = (
+        GlobalBatchMultiTargetQuotaAuditor(
+            min_quota=eff_quota_target,
+            enforce=eff_enforce_quota,
+        )
+        if eff_quota_target > 0.0 or eff_enforce_quota
+        else None
+    )
+    eff_collapse_gate = (
+        collapse_gate
+        if collapse_gate is not None
+        else (MultiTargetCollapseGateConfig() if resolved_profile_name == PST2_V2_PROFILE else None)
+    )
+    rank_id, _ = _get_rank_and_world()
+
+    unwrapped_model = getattr(model, "module", model)
+    has_aux_heads = bool(
+        getattr(unwrapped_model, "abstention_head", None) is not None
+        or getattr(unwrapped_model, "count_head", None) is not None
+    )
+    is_pst2_mixer_loss = bool(_HAS_TORCH and isinstance(loss_fn, PST2MixerLoss))
+
     last_step = len(data_loader) - 1
     losses = Averager()
+    component_averagers: dict[str, Averager] = {}
     batch_time = Averager()
     batch_time_data = Averager()
     samples_per_sec = Averager()
     grad_accum_steps = 1 if late_phase_state is None else late_phase_state["grad_accum_steps"]
-    accum_counter = 0
+    accum_window = GradAccumWindowState(target_grad_accum_steps=grad_accum_steps)
     startup_audit_logged = False
+    sampler_cursor = int(getattr(train_sampler, "_cursor", 0)) if train_sampler is not None else 0
     
     # Check GPU availability once
-    has_cuda = torch.cuda.is_available()
+    has_cuda = bool(_HAS_TORCH and torch.cuda.is_available())
 
     # Need to initialize first "end time", as this is
     # calculated at bottom of batch loop
@@ -859,9 +2114,95 @@ def train_one_epoch(
     iterator = tqdm(data_loader, disable=not is_main_process, ncols=100, desc=f"Epoch {epoch}")
     balanced_lang_batch_props: list[float] = []
 
+    def _save_full_checkpoint(*, write_step_file: bool = True, filename: str = "last.bin") -> None:
+        if save_dir is None:
+            return
+        gathered_rng = _gather_per_rank_rng_states()
+        if distributed and _is_dist_initialized():
+            ddp_sync_point("pre_checkpoint", current_step, device)
+        if is_main_process:
+            _save_model_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                current_step=current_step,
+                save_dir=save_dir,
+                dataset_map_code_label=getattr(data_loader.dataset, "map_code_label", None),
+                global_micro_step=current_micro_step,
+                epoch=epoch,
+                scaler=scaler,
+                train_sampler=train_sampler,
+                sampler_cursor=sampler_cursor,
+                rng_states=gathered_rng,
+                split_fingerprint=split_fingerprint,
+                late_phase_state=late_phase_state,
+                artifact_manifest=artifact_manifest,
+                best_val_metric=best_val_state.get("best_metric") if best_val_state else None,
+                best_val_step=best_val_state.get("best_step") if best_val_state else None,
+                baseline_provenance=baseline_provenance,
+                write_step_file=write_step_file,
+                filename=filename,
+            )
+        if distributed and _is_dist_initialized():
+            ddp_sync_point("post_checkpoint", current_step, device)
+
+    def _flush_grad_window(*, is_partial: bool = False) -> GradAccumUpdateResult:
+        nonlocal current_step
+        if quota_auditor is not None and accum_window.has_pending:
+            active_phase_name = "base"
+            if late_phase_state is not None and late_phase_state.get("training_schedule"):
+                idx_p = int(late_phase_state.get("active_phase_index", 0))
+                sched = late_phase_state["training_schedule"]
+                if 0 <= idx_p < len(sched):
+                    active_phase_name = str(sched[idx_p].get("phase_name", "base"))
+            quota_auditor.verify_optimizer_step(
+                global_step=current_step + 1,
+                phase=active_phase_name,
+                distributed=distributed,
+                device=device,
+                rank=rank_id,
+            )
+        res = apply_grad_accum_step(
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            current_step=current_step,
+            actual_microbatches=accum_window.microbatches_in_window,
+            target_grad_accum_steps=accum_window.target_grad_accum_steps,
+            examples_in_window=accum_window.examples_in_window,
+            loss_divisor=float(accum_window.target_grad_accum_steps),
+            normalize_by_examples=False,
+            scaler=scaler,
+            max_grad_norm=1.0,
+            late_phase_state=late_phase_state,
+            global_micro_step=current_micro_step,
+            save_dir=save_dir,
+            log_wandb=log_wandb,
+            is_main_process=is_main_process,
+        )
+        current_step = res.new_step
+        accum_window.reset(
+            target_grad_accum_steps=(
+                1 if late_phase_state is None else int(late_phase_state["grad_accum_steps"])
+            )
+        )
+        if res.amp_step_skipped and is_main_process:
+            tqdm.write(
+                f"[AMP] GradScaler skipped optimizer step at global_step={current_step} "
+                f"(scale {res.prev_scaler_scale}->{res.new_scaler_scale}); "
+                "step/scheduler/phase counters held unchanged."
+            )
+        return res
+
     for batch_idx, batch in enumerate(iterator):
         if total_steps is not None and current_step >= total_steps:
             break
+
+        sampler_cursor = (
+            int(getattr(train_sampler, "_cursor", batch_idx + 1))
+            if train_sampler is not None
+            else (batch_idx + 1)
+        )
 
         _apply_step_phase_if_needed(
             late_phase_state=late_phase_state,
@@ -874,6 +2215,8 @@ def train_one_epoch(
             is_main_process=is_main_process,
         )
         grad_accum_steps = 1 if late_phase_state is None else late_phase_state["grad_accum_steps"]
+        if not accum_window.has_pending:
+            accum_window.target_grad_accum_steps = grad_accum_steps
 
         if (
             balanced_language_sampling
@@ -909,7 +2252,7 @@ def train_one_epoch(
 
         # Deprecated metric-triggered switch. It is only applied between optimizer
         # updates, never in the middle of an accumulation window.
-        if late_phase_state is not None and late_phase_state["pending_switch"] and accum_counter == 0:
+        if late_phase_state is not None and late_phase_state["pending_switch"] and not accum_window.has_pending:
             _apply_late_phase_switch(
                 late_phase_state=late_phase_state,
                 optimizer=optimizer,
@@ -919,18 +2262,21 @@ def train_one_epoch(
                 log_wandb=log_wandb,
             )
             grad_accum_steps = late_phase_state["grad_accum_steps"]
+            accum_window.target_grad_accum_steps = grad_accum_steps
 
-        # A micro step is one dataloader batch on each process. Gradients from
-        # micro steps are accumulated until accum_counter reaches
-        # grad_accum_steps; only then do we call optimizer.step() and increment
-        # global_step/current_step.
         current_micro_step += 1
 
         if debug_double_audit and is_main_process and not startup_audit_logged:
             _print_debug_double_startup(debug_double_audit_info)
             startup_audit_logged = True
 
-        if min_double_steps and current_step < min_double_steps and min_double_ratio > 0:
+        # Legacy post-batch replacement is bypassed on pst2_v2 & JointStratifiedBatchSampler paths (D2).
+        if (
+            not skip_post_batch_min_double
+            and min_double_steps
+            and current_step < min_double_steps
+            and min_double_ratio > 0
+        ):
             dataset = data_loader.dataset
             if not hasattr(dataset, "_double_indices"):
                 target_cols = getattr(dataset, "target_cols", [])
@@ -961,8 +2307,8 @@ def train_one_epoch(
                         sampled_indices = random.choices(double_indices, k=replace_count)
                         sampled_items = [dataset[idx] for idx in sampled_indices]
                         rank = None
-                        if torch.distributed.is_available() and torch.distributed.is_initialized():
-                            rank = torch.distributed.get_rank()
+                        if _is_dist_initialized():
+                            rank = dist.get_rank()
                         stacked_items = collate_sampled_items(sampled_items, rank=rank)
                         for key, stacked in stacked_items.items():
                             if torch.is_tensor(batch[key]):
@@ -973,7 +2319,8 @@ def train_one_epoch(
                                 for idx, row_idx in enumerate(replace_idx):
                                     batch[key][row_idx] = stacked[idx]
 
-        will_step = (accum_counter + 1) == grad_accum_steps
+        will_step = (accum_window.microbatches_in_window + 1) == accum_window.target_grad_accum_steps
+        is_sync_microbatch = will_step or (batch_idx == last_step)
         next_global_step = current_step + 1 if will_step else current_step
         do_debug_audit = (
             debug_double_audit
@@ -993,13 +2340,23 @@ def train_one_epoch(
                 debug_samples=debug_double_audit_samples,
                 debug_assert_min_ratio=debug_double_assert_min_ratio,
             )
-            # TODO: Thread order_invariant_loss/push_to_pad_loss/gate_loss components for singles vs doubles.
 
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         attention_mask = batch["attention_mask"].to(device, non_blocking=True)
         targets_seq2seq = batch['targets_seq2seq'].to(device, non_blocking=True)
         targets_linear = batch['targets_linear'].to(device, non_blocking=True)
         gold_num_codes = batch['gold_num_codes'].to(device, non_blocking=True)
+        occ_loss_mask = batch.get("occupational_loss_mask")
+        if occ_loss_mask is not None and torch.is_tensor(occ_loss_mask):
+            occ_loss_mask = occ_loss_mask.to(device, non_blocking=True)
+        if quota_auditor is not None:
+            quota_auditor.record_microbatch(
+                gold_num_codes,
+                occupational_loss_mask=occ_loss_mask,
+            )
+        abstention_target = batch.get("abstention_target")
+        if abstention_target is not None and torch.is_tensor(abstention_target):
+            abstention_target = abstention_target.to(device, non_blocking=True)
 
         if os.getenv("DEBUG_BLOCK2") == "1" and is_main_process:
             block_size = loss_fn.loss_fn_seq2seq.block_size
@@ -1029,323 +2386,275 @@ def train_one_epoch(
         target_seq2seq_input = targets_seq2seq[:, :-1]
         target_mask, target_padding_mask = create_mask(target_seq2seq_input, PAD_IDX, device)
 
-        # Forward pass with optional AMP
-        if scaler is not None:
-            with autocast('cuda'):
-                out_seq2seq, out_linear = model(
+        should_measure_grad_contrib = bool(
+            log_encoder_grad_contributions
+            and is_main_process
+            and is_pst2_mixer_loss
+            and measure_encoder_grad_contributions is not None
+            and will_step
+            and grad_contrib_log_interval > 0
+            and (next_global_step % grad_contrib_log_interval == 0)
+        )
+
+        if not accum_window.has_pending:
+            _zero_optimizer_grad(optimizer)
+
+        grad_contrib_report: dict[str, Any] | None = None
+        weighted_tensors: dict[str, Any] | None = None
+
+        def _forward_and_loss() -> tuple[Any, Any, Any]:
+            nonlocal weighted_tensors
+            if has_aux_heads and is_pst2_mixer_loss:
+                out_s2s, out_lin, aux = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    target=target_seq2seq_input,
+                    target_mask=target_mask,
+                    target_padding_mask=target_padding_mask,
+                    return_aux=True,
+                )
+            else:
+                out_s2s, out_lin = model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     target=target_seq2seq_input,
                     target_mask=target_mask,
                     target_padding_mask=target_padding_mask,
                 )
+                aux = {}
 
-                loss = loss_fn(
-                    out_seq2seq=out_seq2seq,
-                    out_linear=out_linear,
+            if is_pst2_mixer_loss:
+                loss_val, comp_info = loss_fn(
+                    out_seq2seq=out_s2s,
+                    out_linear=out_lin,
                     target_seq2seq=targets_seq2seq,
                     target_linear=targets_linear,
-                    gold_num_codes=gold_num_codes if use_gold_num_codes_loss else None,
-                    )
-        else:
-            out_seq2seq, out_linear = model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                target=target_seq2seq_input,
-                target_mask=target_mask,
-                target_padding_mask=target_padding_mask,
-            )
+                    gold_num_codes=gold_num_codes,
+                    occupational_loss_mask=occ_loss_mask,
+                    count_logits=aux.get("count_logits"),
+                    abstention_logits=aux.get("abstention_logits"),
+                    abstention_target=abstention_target,
+                    return_components=True,
+                    return_weighted_tensors=should_measure_grad_contrib,
+                )
+                if should_measure_grad_contrib:
+                    weighted_tensors = comp_info.get("weighted_tensors")
+                for ck in ("seq2seq", "seq2seq_component", "seq2seq_stop", "flat", "count", "abstention"):
+                    if ck in comp_info:
+                        if ck not in component_averagers:
+                            component_averagers[ck] = Averager()
+                        component_averagers[ck].update(float(comp_info[ck]), int(out_s2s.size(0)))
+                return out_s2s, out_lin, loss_val
 
-            loss = loss_fn(
-                out_seq2seq=out_seq2seq,
-                out_linear=out_linear,
+            loss_val = loss_fn(
+                out_seq2seq=out_s2s,
+                out_linear=out_lin,
                 target_seq2seq=targets_seq2seq,
                 target_linear=targets_linear,
                 gold_num_codes=gold_num_codes if use_gold_num_codes_loss else None,
-                )
-        losses.update(loss.item(), out_seq2seq.size(0))
-        if loss_debug_every > 0 and is_main_process and will_step and next_global_step % loss_debug_every == 0:
-            debug_info = loss_fn.loss_fn_seq2seq.last_debug
-            block2_start = loss_fn.loss_fn_seq2seq.block_size
-            doubles_mask = gold_num_codes >= 2
-            pred_tokens = out_seq2seq.argmax(dim=-1)
-            block2_tokens = pred_tokens[:, block2_start:block2_start + loss_fn.loss_fn_seq2seq.block_size]
-            pred_has2 = (block2_tokens != PAD_IDX).any(dim=1)
-            pad_inside_block_mask = (block2_tokens[:, 1:] == PAD_IDX).any(dim=1)
-            if doubles_mask.any():
-                block2_nonpad_rate = float(pred_has2[doubles_mask].float().mean().item())
-                pad_probs = torch.softmax(out_seq2seq[:, block2_start, :], dim=-1)[:, PAD_IDX]
-                pad_start_prob = float(pad_probs[doubles_mask].mean().item())
-                pad_probs_block2 = torch.softmax(out_seq2seq[:, block2_start:block2_start + loss_fn.loss_fn_seq2seq.block_size, :], dim=-1)[..., PAD_IDX]
-                p_pad_block2_mean_d = float(pad_probs_block2[doubles_mask].mean().item())
-                pad_inside_pred_has2 = float(pad_inside_block_mask[pred_has2].float().mean().item()) if pred_has2.any() else float("nan")
-                pad_inside_gold_has2 = float(pad_inside_block_mask[doubles_mask].float().mean().item())
-            else:
-                block2_nonpad_rate = float("nan")
-                pad_start_prob = float("nan")
-                p_pad_block2_mean_d = float("nan")
-                pad_inside_pred_has2 = float("nan")
-                pad_inside_gold_has2 = float("nan")
-
-            gate_target_pos = 1 + block2_start
-            gate_target = targets_seq2seq[:, gate_target_pos]
-            gate_target_pad_d = int(((gate_target == PAD_IDX) & doubles_mask).sum().item())
-            gate_target_nonpad_d = int(((gate_target != PAD_IDX) & doubles_mask).sum().item())
-
-            _log_loss_debug(
-                debug_info=debug_info,
-                gold_num_codes=gold_num_codes,
-                step=next_global_step,
-                extra_metrics={
-                    "block2_nonpad_rate_d": f"{block2_nonpad_rate:.3f}",
-                    "p_pad_block2_start_d": f"{pad_start_prob:.3f}",
-                    "p_pad_block2_mean_d": f"{p_pad_block2_mean_d:.3f}",
-                    "pad_inside_block|pred_has2": f"{pad_inside_pred_has2:.3f}",
-                    "pad_inside_block|gold_has2": f"{pad_inside_gold_has2:.3f}",
-                    "gate_target_pad_d": gate_target_pad_d,
-                    "gate_target_nonpad_d": gate_target_nonpad_d,
-                },
             )
-            _run_loss_nan_audit(
-                debug_info=debug_info,
-                gold_num_codes=gold_num_codes,
-                step=next_global_step,
-            )
+            return out_s2s, out_lin, loss_val
 
-        # Backward pass. The loss is divided by grad_accum_steps so the
-        # accumulated gradient has the same scale as one effective batch.
-        if accum_counter == 0:
-            optimizer.zero_grad()
-        loss = loss / grad_accum_steps
-        
-        if scaler is not None:
-            scaler.scale(loss).backward()
-        else:
-            loss.backward()
-        accum_counter += 1
-        did_optimizer_step = False
-        if accum_counter == grad_accum_steps:
+        # Skip redundant DDP gradient all-reduce on intermediate microbatches via model.no_sync()
+        with grad_sync_context(model, should_sync=(not distributed or is_sync_microbatch)):
             if scaler is not None:
-                scaler.unscale_(optimizer)
-                nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                scaler.step(optimizer)
-                scaler.update()
+                with autocast('cuda'):
+                    out_seq2seq, out_linear, raw_loss = _forward_and_loss()
             else:
-                nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-            accum_counter = 0
-            current_step += 1
-            did_optimizer_step = True
+                out_seq2seq, out_linear, raw_loss = _forward_and_loss()
 
-            if late_phase_state is not None and late_phase_state["late_warmup_remaining"] > 0:
-                _apply_late_warmup_step(
-                    late_phase_state=late_phase_state,
-                    optimizer=optimizer,
-                    current_step=current_step,
-                    save_dir=save_dir,
-                    log_wandb=log_wandb,
+            if should_measure_grad_contrib and weighted_tensors:
+                grad_contrib_report = measure_encoder_grad_contributions(
+                    model,
+                    weighted_tensors,
+                    retain_graph=True,
                 )
-            else:
-                scheduler.step()
 
-            _apply_step_phase_if_needed(
-                late_phase_state=late_phase_state,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                global_step=current_step,
-                global_micro_step=current_micro_step,
-                save_dir=save_dir,
-                log_wandb=log_wandb,
-                is_main_process=is_main_process,
-            )
+            losses.update(float(raw_loss.detach().item()), int(out_seq2seq.size(0)))
+
+            if loss_debug_every > 0 and is_main_process and will_step and next_global_step % loss_debug_every == 0:
+                debug_info = getattr(loss_fn.loss_fn_seq2seq, "last_debug", None)
+                block2_start = loss_fn.loss_fn_seq2seq.block_size
+                doubles_mask = gold_num_codes >= 2
+                pred_tokens = out_seq2seq.argmax(dim=-1)
+                block2_tokens = pred_tokens[:, block2_start:block2_start + loss_fn.loss_fn_seq2seq.block_size]
+                pred_has2 = (block2_tokens != PAD_IDX).any(dim=1)
+                pad_inside_block_mask = (block2_tokens[:, 1:] == PAD_IDX).any(dim=1)
+                if doubles_mask.any():
+                    block2_nonpad_rate = float(pred_has2[doubles_mask].float().mean().item())
+                    pad_probs = torch.softmax(out_seq2seq[:, block2_start, :], dim=-1)[:, PAD_IDX]
+                    pad_start_prob = float(pad_probs[doubles_mask].mean().item())
+                    pad_probs_block2 = torch.softmax(out_seq2seq[:, block2_start:block2_start + loss_fn.loss_fn_seq2seq.block_size, :], dim=-1)[..., PAD_IDX]
+                    p_pad_block2_mean_d = float(pad_probs_block2[doubles_mask].mean().item())
+                    pad_inside_pred_has2 = float(pad_inside_block_mask[pred_has2].float().mean().item()) if pred_has2.any() else float("nan")
+                    pad_inside_gold_has2 = float(pad_inside_block_mask[doubles_mask].float().mean().item())
+                else:
+                    block2_nonpad_rate = float("nan")
+                    pad_start_prob = float("nan")
+                    p_pad_block2_mean_d = float("nan")
+                    pad_inside_pred_has2 = float("nan")
+                    pad_inside_gold_has2 = float("nan")
+
+                gate_target_pos = 1 + block2_start
+                gate_target = targets_seq2seq[:, gate_target_pos]
+                gate_target_pad_d = int(((gate_target == PAD_IDX) & doubles_mask).sum().item())
+                gate_target_nonpad_d = int(((gate_target != PAD_IDX) & doubles_mask).sum().item())
+
+                _log_loss_debug(
+                    debug_info=debug_info,
+                    gold_num_codes=gold_num_codes,
+                    step=next_global_step,
+                    extra_metrics={
+                        "block2_nonpad_rate_d": f"{block2_nonpad_rate:.3f}",
+                        "p_pad_block2_start_d": f"{pad_start_prob:.3f}",
+                        "p_pad_block2_mean_d": f"{p_pad_block2_mean_d:.3f}",
+                        "pad_inside_block|pred_has2": f"{pad_inside_pred_has2:.3f}",
+                        "pad_inside_block|gold_has2": f"{pad_inside_gold_has2:.3f}",
+                        "gate_target_pad_d": gate_target_pad_d,
+                        "gate_target_nonpad_d": gate_target_nonpad_d,
+                    },
+                )
+                _run_loss_nan_audit(
+                    debug_info=debug_info,
+                    gold_num_codes=gold_num_codes,
+                    step=next_global_step,
+                )
+
+            # Backward pass. Divide by target_grad_accum_steps; partial windows are
+            # rescaled cleanly by apply_grad_accum_step().
+            loss = raw_loss / accum_window.target_grad_accum_steps
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+
+        accum_window.record_microbatch(int(out_seq2seq.size(0)))
+        did_optimizer_step = False
+        if accum_window.is_ready:
+            update_res = _flush_grad_window(is_partial=False)
+            did_optimizer_step = update_res.step_taken
+
+            if did_optimizer_step and grad_contrib_report is not None and is_main_process:
+                shares_str = " ".join(
+                    f"{k}={v:.3f}(norm={grad_contrib_report['grad_norms'][k]:.4f})"
+                    for k, v in grad_contrib_report["grad_shares"].items()
+                )
+                cos_val = grad_contrib_report.get("seq2seq_flat_cosine")
+                cos_str = f" seq2seq_flat_cos={cos_val:.4f}" if cos_val is not None else ""
+                tqdm.write(f"ENCODER_GRAD_CONTRIB step={current_step} {shares_str}{cos_str}")
+                if save_dir is not None:
+                    grad_log_metrics = {
+                        **{f"enc_grad_norm_{k}": v for k, v in grad_contrib_report["grad_norms"].items()},
+                        **{f"enc_grad_share_{k}": v for k, v in grad_contrib_report["grad_shares"].items()},
+                    }
+                    if cos_val is not None:
+                        grad_log_metrics["enc_grad_seq2seq_flat_cos"] = cos_val
+                    update_summary(
+                        current_step,
+                        metrics=grad_log_metrics,
+                        filename=os.path.join(save_dir, "logs.csv"),
+                        log_wandb=log_wandb,
+                    )
 
             if _distributed_stop_requested(device):
-                if distributed and dist.is_available() and dist.is_initialized():
-                    ddp_sync_point("pre_signal_checkpoint", current_step, device)
                 if is_main_process:
                     tqdm.write(
                         f"Received {_REQUESTED_STOP_SIGNAL}; saving checkpoint at "
                         f"global_step={current_step}, global_micro_step={current_micro_step} and stopping."
                     )
-                    _save_model_checkpoint(
-                        model=model,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        current_step=current_step,
-                        save_dir=save_dir,
-                        dataset_map_code_label=data_loader.dataset.map_code_label,
-                        global_micro_step=current_micro_step,
-                    )
-                if distributed and dist.is_available() and dist.is_initialized():
-                    ddp_sync_point("post_signal_checkpoint", current_step, device)
+                _save_full_checkpoint(write_step_file=True, filename="last.bin")
                 break
 
         elapsed = time.time() - end
         batch_time.update(elapsed)
-        samples_per_sec.update(out_seq2seq.size(0) / elapsed)
+        samples_per_sec.update(out_seq2seq.size(0) / max(elapsed, 1e-9))
 
         if is_main_process and did_optimizer_step and (current_step % log_interval == 0 or batch_idx == last_step):
-            # Calculate ETA
             batches_remaining = len(data_loader) - (batch_idx + 1)
             eta_seconds = batches_remaining * batch_time.avg
             eta_str = f"{int(eta_seconds // 60)}m{int(eta_seconds % 60):02d}s"
-            
-            # Get current learning rate
             current_lr = optimizer.param_groups[0]['lr']
-            
             phase_name = _schedule_metrics(late_phase_state, current_micro_step)["phase_name"] if late_phase_state is not None else "base"
+            comp_str = ""
+            if component_averagers:
+                comp_parts = [f"{k}={avg.avg:.4f}" for k, avg in component_averagers.items() if avg.count > 0]
+                if comp_parts:
+                    comp_str = " | " + " ".join(comp_parts)
             tqdm.write(f'[Epoch {epoch}] Optimizer step {current_step} | Micro step {current_micro_step} | '
                        f'Batch {batch_idx + 1}/{len(data_loader)} | '
                        f'Phase: {phase_name} | '
-                       f'Loss: {losses.avg:.6f} | '
+                       f'Loss: {losses.avg:.6f}{comp_str} | '
                        f'LR: {current_lr:.2e} | '
                        f'Batch time: {batch_time.avg:.2f}s (data: {batch_time_data.avg:.2f}s) | '
                        f'Samples/sec: {samples_per_sec.avg:.1f} | '
                        f'ETA: {eta_str}')
-            
-            # Print GPU memory stats if using CUDA
             if has_cuda:
                 tqdm.write(f'  GPU Memory - Allocated: {torch.cuda.max_memory_allocated() / (1024 ** 3):.2f} GB | '
                            f'Reserved: {torch.cuda.max_memory_reserved() / (1024 ** 3):.2f} GB')
 
-        if did_optimizer_step and save_interval is not None and current_step % save_interval == 0 and distributed and dist.is_available() and dist.is_initialized():
-            ddp_sync_point("pre_checkpoint", current_step, device)
-            if is_main_process and not save_each_epoch:
-                _save_model_checkpoint(
-                    model=model,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    current_step=current_step,
-                    save_dir=save_dir,
-                    dataset_map_code_label=data_loader.dataset.map_code_label,
-                    global_micro_step=current_micro_step,
-                )
-            ddp_sync_point("post_checkpoint", current_step, device)
-        elif did_optimizer_step and save_interval is not None and current_step % save_interval == 0 and is_main_process and not save_each_epoch:
-            _save_model_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                current_step=current_step,
-                save_dir=save_dir,
-                dataset_map_code_label=data_loader.dataset.map_code_label,
-                global_micro_step=current_micro_step,
-            )
+        if did_optimizer_step and save_interval is not None and current_step % save_interval == 0 and not save_each_epoch:
+            _save_full_checkpoint(write_step_file=True, filename="last.bin")
 
         is_eval_step = did_optimizer_step and eval_interval is not None and current_step % eval_interval == 0
-        if eval_interval is not None and distributed and dist.is_available() and dist.is_initialized():
+        if eval_interval is not None and distributed and _is_dist_initialized():
             eval_tensor = torch.tensor(1 if is_eval_step and is_main_process else 0, device=device)
             ddp_broadcast(eval_tensor, "eval_flag", current_step, device)
             is_eval_step = bool(eval_tensor.item())
-        if is_eval_step and distributed and dist.is_available() and dist.is_initialized():
-            ddp_sync_point("pre_eval", current_step, device)
-            eval_error = None
-            probe_error = None
-            eval_loss = float("nan")
-            eval_loss_linear = float("nan")
-            eval_loss_seq2seq = float("nan")
-            eval_seq_acc = float("nan")
-            eval_token_acc = float("nan")
-            eval_flat_acc = float("nan")
-            gating_summary = {}
-            late_phase_metrics = {}
+
+        if is_eval_step and data_loader_eval is not None:
+            is_full_val_pass = (
+                frozen_val_panel is None
+                or full_val_interval is None
+                or (full_val_interval > 0 and current_step % full_val_interval == 0)
+            )
+            if distributed and _is_dist_initialized():
+                ddp_sync_point("pre_eval", current_step, device)
+
+            local_errors: list[str] = []
+            eval_result: dict[str, Any] | None = None
             try:
-                try:
-                    if is_main_process:
-                        tqdm.write('\n' + '='*80)
-                        tqdm.write('Starting evaluation pass...')
-                    compute_gating_metrics = (
-                        late_phase_state is not None
-                        and late_phase_state.get("gate_switch_enabled", False)
-                        and is_main_process
-                    )
-                    eval_loss, eval_loss_linear, eval_loss_seq2seq, eval_seq_acc, eval_token_acc, eval_flat_acc, gating_metrics, lang_metrics = evaluate(
-                        model=model,
-                        data_loader=data_loader_eval,
-                        loss_fn=loss_fn,
-                        device=device,
-                        disallow_pad_inside_block=disallow_pad_inside_block,
-                        disallow_zero_at_block_start=disallow_zero_at_block_start,
-                        constrain_to_valid_pst2=constrain_to_valid_pst2,
-                        valid_pst2_decode_mode=valid_pst2_decode_mode,
-                        compute_gating_metrics=compute_gating_metrics,
-                        require_gold_num_codes=compute_gating_metrics,
-                        run_probe=False,
-                        log_interval=log_interval if is_main_process else max(log_interval, 1_000_000),
-                    )
-                    model.train()
-
-                    if is_main_process:
-                        # Print evaluation summary
-                        tqdm.write('='*80)
-                        tqdm.write(f'EVALUATION RESULTS (Step {current_step})')
-                        tqdm.write('='*80)
-                        tqdm.write(f'Validation Loss     : {eval_loss:.6f} (Linear: {eval_loss_linear:.6f}, Seq2Seq: {eval_loss_seq2seq:.6f})')
-                        tqdm.write(f'Training Loss       : {losses.avg:.6f}')
-                        tqdm.write(f'Sequence Accuracy   : {eval_seq_acc:.2f}%')
-                        tqdm.write(f'Token Accuracy      : {eval_token_acc:.2f}%')
-                        tqdm.write(f'Flat Accuracy       : {eval_flat_acc:.2f}%')
-                        tqdm.write(f'Learning Rate       : {optimizer.param_groups[0]["lr"]:.2e}')
-                        
-                        # Print language-specific metrics
-                        if lang_metrics:
-                            tqdm.write('-'*80)
-                            tqdm.write('LANGUAGE-SPECIFIC METRICS:')
-                            langs = sorted(set(k.split('_')[-1] for k in lang_metrics.keys() if k.startswith('seq_acc_')))
-                            for lang in langs:
-                                seq_key = f'seq_acc_{lang}'
-                                token_key = f'token_acc_{lang}'
-                                count_key = f'count_{lang}'
-                                if seq_key in lang_metrics and token_key in lang_metrics:
-                                    tqdm.write(f'  {lang:>6s}: Seq Acc: {lang_metrics[seq_key]:.2f}% | Token Acc: {lang_metrics[token_key]:.2f}% | Count: {lang_metrics.get(count_key, 0)}')
-                        
-                        tqdm.write('='*80 + '\n')
-
-                        if late_phase_state is not None:
-                            late_phase_metrics.update(_schedule_metrics(late_phase_state, current_micro_step))
-
-                        gating_summary = gating_metrics or {}
-                        if (
-                            late_phase_state is not None
-                            and late_phase_state.get("gate_switch_enabled", False)
-                            and gating_summary
-                        ):
-                            gate_metric = late_phase_state["gate_stabilize_metric"]
-                            if gate_metric in gating_summary:
-                                history = late_phase_state["gate_metric_history"]
-                                history.append(gating_summary[gate_metric])
-                                if (
-                                    (not late_phase_state["enabled"] or not late_phase_state["late_switch_once"])
-                                    and _is_gate_stable(late_phase_state)
-                                ):
-                                    late_phase_state["pending_switch"] = True
-
-                        update_summary(
-                            current_step,
-                            metrics={
-                                'global_step': current_step,
-                                'global_micro_step': current_micro_step,
-                                'batch_time': batch_time.avg,
-                                'batch_time_data': batch_time_data.avg,
-                                'train_loss': losses.avg,
-                                'val_loss': eval_loss,
-                                'val_loss_linear': eval_loss_linear,
-                                'val_loss_seq2seq': eval_loss_seq2seq,
-                                'seq_acc': eval_seq_acc,
-                                'token_acc': eval_token_acc,
-                                'flat_acc': eval_flat_acc,
-                                'lr': optimizer.param_groups[0]['lr'],
-                                **gating_summary,
-                                **late_phase_metrics,
-                                **lang_metrics,
-                            },
-                            filename=os.path.join(save_dir, 'logs.csv'),
-                            log_wandb=log_wandb,
-                        )
-                except Exception as exc:
-                    eval_error = exc
                 if is_main_process:
-                    try:
+                    tqdm.write('\n' + '='*80)
+                    tqdm.write(
+                        f'Starting {"FULL" if is_full_val_pass else "FROZEN-PANEL"} evaluation pass...'
+                    )
+                compute_gating_metrics = bool(
+                    late_phase_state is not None
+                    and late_phase_state.get("gate_switch_enabled", False)
+                )
+                eval_result = evaluate(
+                    model=model,
+                    data_loader=data_loader_eval,
+                    loss_fn=loss_fn,
+                    device=device,
+                    disallow_pad_inside_block=disallow_pad_inside_block,
+                    disallow_zero_at_block_start=disallow_zero_at_block_start,
+                    constrain_to_valid_pst2=constrain_to_valid_pst2,
+                    valid_pst2_decode_mode=valid_pst2_decode_mode,
+                    compute_gating_metrics=compute_gating_metrics,
+                    require_gold_num_codes=compute_gating_metrics,
+                    run_probe=False,
+                    log_interval=log_interval if is_main_process else max(log_interval, 1_000_000),
+                    sync_distributed=distributed,
+                    free_decoder=free_decoder,
+                    eval_free_decoding=eval_free_decoding,
+                    eval_teacher_forced_diagnostics=eval_teacher_forced_diagnostics,
+                    lookup=lookup,
+                    no_signal_policy=no_signal_policy,
+                    known_languages=known_eval_languages,
+                    code_width=eval_code_width,
+                    slot_capacity=eval_slot_capacity,
+                    is_full_validation=is_full_val_pass,
+                    panel=None if is_full_val_pass else frozen_val_panel,
+                    return_full_dict=True,
+                )
+            except Exception as exc:
+                local_errors.append(f"eval_error: {type(exc).__name__}: {exc}")
+
+            # Rank-0 legacy probe strictly wrapped in preserve_model_training_mode(model)
+            if is_main_process and not eval_free_decoding and not local_errors:
+                try:
+                    with preserve_model_training_mode(model):
                         _run_pst2_eval_probe(
                             model=model,
                             data_loader=data_loader_eval,
@@ -1354,117 +2663,40 @@ def train_one_epoch(
                             seed=42,
                             disallow_pad_inside_block=disallow_pad_inside_block,
                             disallow_zero_at_block_start=disallow_zero_at_block_start,
+                            constrain_to_valid_pst2=constrain_to_valid_pst2,
+                            valid_pst2_decode_mode=valid_pst2_decode_mode,
                         )
-                    except Exception as exc:
-                        probe_error = exc
-            finally:
-                ddp_sync_point("post_eval", current_step, device)
+                except Exception as exc:
+                    local_errors.append(f"probe_error: {type(exc).__name__}: {exc}")
 
-            eval_failed = torch.tensor(
-                1 if (eval_error is not None or probe_error is not None) else 0,
-                device=device,
-                dtype=torch.float32,
-            )
-            ddp_broadcast(eval_failed, "eval_failed", current_step, device)
-            metrics_to_broadcast = [
-                ("val_loss", eval_loss),
-                ("val_loss_linear", eval_loss_linear),
-                ("val_loss_seq2seq", eval_loss_seq2seq),
-                ("seq_acc", eval_seq_acc),
-                ("token_acc", eval_token_acc),
-                ("flat_acc", eval_flat_acc),
-                ("gating_precision", gating_summary.get("gating_precision", float("nan"))),
-                ("gating_recall", gating_summary.get("gating_recall", float("nan"))),
-                ("gating_f1", gating_summary.get("gating_f1", float("nan"))),
-                ("gating_tp", gating_summary.get("gating_tp", float("nan"))),
-                ("gating_fp", gating_summary.get("gating_fp", float("nan"))),
-                ("gating_fn", gating_summary.get("gating_fn", float("nan"))),
-                ("gating_tn", gating_summary.get("gating_tn", float("nan"))),
-                ("late_phase_enabled", late_phase_metrics.get("late_phase_enabled", 0)),
-                ("grad_accum_steps", late_phase_metrics.get("grad_accum_steps", 1)),
-                ("effective_batch", late_phase_metrics.get("effective_batch", float("nan"))),
-            ]
-            for name, value in metrics_to_broadcast:
-                tensor = torch.tensor(float(value), device=device, dtype=torch.float32)
-                ddp_broadcast(tensor, f"metric:{name}", current_step, device)
-            
-            # Broadcast language-specific metrics
-            for lang_key, lang_value in lang_metrics.items():
-                tensor = torch.tensor(float(lang_value), device=device, dtype=torch.float32)
-                ddp_broadcast(tensor, f"metric:{lang_key}", current_step, device)
-            
-            if eval_failed.item() == 1:
-                if eval_error is not None:
-                    raise eval_error
-                if probe_error is not None:
-                    raise probe_error
-                raise RuntimeError("Eval/probe failed on rank0; aborting on all ranks.")
-
-            switch_tensor = torch.tensor(
-                1
-                if (
-                    late_phase_state is not None
-                    and late_phase_state.get("gate_switch_enabled", False)
-                    and late_phase_state["pending_switch"]
-                )
-                else 0,
-                device=device,
-            )
-            ddp_broadcast(switch_tensor, "switch_flag", current_step, device)
-            if late_phase_state is not None and switch_tensor.item() == 1:
-                late_phase_state["pending_switch"] = True
-        elif is_eval_step and is_main_process:
-            tqdm.write('\n' + '='*80)
-            tqdm.write('Starting evaluation pass...')
-            compute_gating_metrics = (
-                late_phase_state is not None
-                and late_phase_state.get("gate_switch_enabled", False)
-            )
-            eval_loss, eval_loss_linear, eval_loss_seq2seq, eval_seq_acc, eval_token_acc, eval_flat_acc, gating_metrics, lang_metrics = evaluate(
-                model=model,
-                data_loader=data_loader_eval,
-                loss_fn=loss_fn,
-                device=device,
-                disallow_pad_inside_block=disallow_pad_inside_block,
-                disallow_zero_at_block_start=disallow_zero_at_block_start,
-                constrain_to_valid_pst2=constrain_to_valid_pst2,
-                valid_pst2_decode_mode=valid_pst2_decode_mode,
-                compute_gating_metrics=compute_gating_metrics,
-                require_gold_num_codes=compute_gating_metrics,
-                run_probe=True,
-            )
+            # Always restore training mode on EVERY rank
             model.train()
-            
-            # Print evaluation summary
-            tqdm.write('='*80)
-            tqdm.write(f'EVALUATION RESULTS (Step {current_step})')
-            tqdm.write('='*80)
-            tqdm.write(f'Validation Loss     : {eval_loss:.6f} (Linear: {eval_loss_linear:.6f}, Seq2Seq: {eval_loss_seq2seq:.6f})')
-            tqdm.write(f'Training Loss       : {losses.avg:.6f}')
-            tqdm.write(f'Sequence Accuracy   : {eval_seq_acc:.2f}%')
-            tqdm.write(f'Token Accuracy      : {eval_token_acc:.2f}%')
-            tqdm.write(f'Flat Accuracy       : {eval_flat_acc:.2f}%')
-            tqdm.write(f'Learning Rate       : {optimizer.param_groups[0]["lr"]:.2e}')
-            
-            # Print language-specific metrics
-            if lang_metrics:
-                tqdm.write('-'*80)
-                tqdm.write('LANGUAGE-SPECIFIC METRICS:')
-                langs = sorted(set(k.split('_')[-1] for k in lang_metrics.keys() if k.startswith('seq_acc_')))
-                for lang in langs:
-                    seq_key = f'seq_acc_{lang}'
-                    token_key = f'token_acc_{lang}'
-                    count_key = f'count_{lang}'
-                    if seq_key in lang_metrics and token_key in lang_metrics:
-                        tqdm.write(f'  {lang:>6s}: Seq Acc: {lang_metrics[seq_key]:.2f}% | Token Acc: {lang_metrics[token_key]:.2f}% | Count: {lang_metrics.get(count_key, 0)}')
-            
-            tqdm.write('='*80 + '\n')
 
-            late_phase_metrics = {}
+            # Cross-rank error reduction: any rank error aborts all ranks cleanly without hang
+            if distributed and _is_dist_initialized():
+                all_errors = check_distributed_errors(local_errors)
+                ddp_sync_point("post_eval", current_step, device)
+            else:
+                all_errors = local_errors
+
+            if all_errors:
+                raise RuntimeError(f"Distributed evaluation failed at step {current_step}: {all_errors}")
+
+            assert eval_result is not None
+            eval_loss = float(eval_result["val_loss"])
+            eval_loss_linear = float(eval_result["val_loss_linear"])
+            eval_loss_seq2seq = float(eval_result["val_loss_seq2seq"])
+            eval_seq_acc = float(eval_result["seq_acc"])
+            eval_token_acc = float(eval_result["token_acc"])
+            eval_flat_acc = float(eval_result["flat_acc"])
+            gating_summary = eval_result.get("gating_metrics") or {}
+            lang_metrics = eval_result.get("lang_metrics") or {}
+            extra_eval_metrics = eval_result.get("extra_metrics") or {}
+
+            late_phase_metrics: dict[str, Any] = {}
             if late_phase_state is not None:
                 late_phase_metrics.update(_schedule_metrics(late_phase_state, current_micro_step))
 
-            gating_summary = gating_metrics or {}
             if (
                 late_phase_state is not None
                 and late_phase_state.get("gate_switch_enabled", False)
@@ -1480,95 +2712,191 @@ def train_one_epoch(
                     ):
                         late_phase_state["pending_switch"] = True
 
-            update_summary(
-                current_step,
-                metrics={
-                    'global_step': current_step,
-                    'global_micro_step': current_micro_step,
-                    'batch_time': batch_time.avg,
-                    'batch_time_data': batch_time_data.avg,
-                    'train_loss': losses.avg,
-                    'val_loss': eval_loss,
-                    'val_loss_linear': eval_loss_linear,
-                    'val_loss_seq2seq': eval_loss_seq2seq,
-                    'seq_acc': eval_seq_acc,
-                    'token_acc': eval_token_acc,
-                    'flat_acc': eval_flat_acc,
-                    'lr': optimizer.param_groups[0]['lr'],
-                    **gating_summary,
-                    **late_phase_metrics,
-                    **lang_metrics,
-                },
-                filename=os.path.join(save_dir, 'logs.csv'),
-                log_wandb=log_wandb,
-            )
+            # Select best checkpoint on FULL natural, non-oversampled validation ONLY,
+            # enforcing required multi-target collapse & measured-baseline promotion gate (Req 3).
+            improved_best_val = False
+            collapse_gate_result: CollapseGateResult | None = None
+            promotion_decision: CheckpointPromotionDecision | None = None
+            if is_full_val_pass and best_val_state is not None:
+                merged_for_select = {
+                    "seq_acc": eval_seq_acc,
+                    **extra_eval_metrics,
+                }
+                promotion_decision = evaluate_checkpoint_promotion(
+                    merged_for_select,
+                    primary_metric=primary_val_metric,
+                    previous_best_score=best_val_state.get("best_metric"),
+                    collapse_gate=eff_collapse_gate,
+                )
+                collapse_gate_result = promotion_decision.gate_result
+                if collapse_gate_result is not None and not collapse_gate_result.passed and is_main_process:
+                    tqdm.write(
+                        f"[CollapseGate] Step {current_step} BLOCKED for best_val.bin promotion: "
+                        f"reasons={list(collapse_gate_result.reasons)} "
+                        f"observed={collapse_gate_result.observed}"
+                    )
+                if promotion_decision.promoted and promotion_decision.primary_metric is not None and promotion_decision.candidate_score is not None:
+                    best_val_state["best_metric"] = promotion_decision.candidate_score
+                    best_val_state["best_metric_name"] = promotion_decision.primary_metric
+                    best_val_state["best_step"] = current_step
+                    improved_best_val = True
+
+                if save_dir is not None and is_main_process:
+                    promo_log_path = os.path.join(save_dir, "checkpoint_promotion_log.jsonl")
+                    promo_entry = {
+                        "step": int(current_step),
+                        "epoch": int(epoch),
+                        **promotion_decision.to_dict(),
+                    }
+                    with open(promo_log_path, "a", encoding="utf-8") as promo_fh:
+                        promo_fh.write(json.dumps(promo_entry, ensure_ascii=False) + "\n")
+
+            if improved_best_val and save_dir is not None:
+                gathered_rng = _gather_per_rank_rng_states()
+                if distributed and _is_dist_initialized():
+                    ddp_sync_point("pre_best_val_ckpt", current_step, device)
+                if is_main_process:
+                    _save_best_val_checkpoint(
+                        model=model,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        current_step=current_step,
+                        save_dir=save_dir,
+                        dataset_map_code_label=getattr(data_loader.dataset, "map_code_label", None),
+                        global_micro_step=current_micro_step,
+                        epoch=epoch,
+                        scaler=scaler,
+                        train_sampler=train_sampler,
+                        sampler_cursor=sampler_cursor,
+                        rng_states=gathered_rng,
+                        split_fingerprint=split_fingerprint,
+                        late_phase_state=late_phase_state,
+                        artifact_manifest=artifact_manifest,
+                        best_val_metric=best_val_state.get("best_metric"),
+                        best_val_step=best_val_state.get("best_step"),
+                        baseline_provenance=baseline_provenance,
+                    )
+                    tqdm.write(
+                        f"Saved new best_val.bin at step={current_step} "
+                        f"({best_val_state['best_metric_name']}={best_val_state['best_metric']:.4f})"
+                    )
+                if distributed and _is_dist_initialized():
+                    ddp_sync_point("post_best_val_ckpt", current_step, device)
+
+            if is_main_process:
+                tqdm.write('='*80)
+                tqdm.write(f'EVALUATION RESULTS (Step {current_step})')
+                tqdm.write('='*80)
+                tqdm.write(f'Validation Loss     : {eval_loss:.6f} (Linear: {eval_loss_linear:.6f}, Seq2Seq: {eval_loss_seq2seq:.6f})')
+                tqdm.write(f'Training Loss       : {losses.avg:.6f}')
+                tqdm.write(f'Sequence Accuracy   : {eval_seq_acc:.2f}%')
+                tqdm.write(f'Token Accuracy      : {eval_token_acc:.2f}%')
+                tqdm.write(f'Flat Accuracy       : {eval_flat_acc:.2f}%')
+                if "free_decoding_exact_set_match_end_to_end" in extra_eval_metrics:
+                    tqdm.write(
+                        f"Free-Decode Exact   : {extra_eval_metrics['free_decoding_exact_set_match_end_to_end']*100:.2f}% "
+                        f"(eligible: {extra_eval_metrics.get('free_decoding_exact_set_match_eligible', 0.0)*100:.2f}%)"
+                    )
+                if "flat_head_micro_f1" in extra_eval_metrics:
+                    tqdm.write(
+                        f"Flat-Head Logits F1 : {extra_eval_metrics['flat_head_micro_f1']*100:.2f}% "
+                        f"(exact: {extra_eval_metrics.get('flat_head_exact_match', 0.0)*100:.2f}%)"
+                    )
+                tqdm.write(f'Learning Rate       : {optimizer.param_groups[0]["lr"]:.2e}')
+
+                if lang_metrics:
+                    tqdm.write('-'*80)
+                    tqdm.write('LANGUAGE-SPECIFIC METRICS:')
+                    langs = sorted(set(k.split('_')[-1] for k in lang_metrics.keys() if k.startswith('seq_acc_')))
+                    for lang in langs:
+                        seq_key = f'seq_acc_{lang}'
+                        token_key = f'token_acc_{lang}'
+                        count_key = f'count_{lang}'
+                        if seq_key in lang_metrics and token_key in lang_metrics:
+                            tqdm.write(f'  {lang:>6s}: Seq Acc: {lang_metrics[seq_key]:.2f}% | Token Acc: {lang_metrics[token_key]:.2f}% | Count: {lang_metrics.get(count_key, 0)}')
+                tqdm.write('='*80 + '\n')
+
+                if save_dir is not None:
+                    train_comp_logs = {
+                        f"train_loss_{k}": avg.avg
+                        for k, avg in component_averagers.items()
+                        if avg.count > 0
+                    }
+                    quota_logs: dict[str, Any] = {}
+                    if quota_auditor is not None and quota_auditor.last_step_audit is not None:
+                        quota_logs["train_multi_target_share"] = float(
+                            quota_auditor.last_step_audit["global_share"]
+                        )
+                        quota_logs["train_min_global_multi_target_share"] = float(
+                            quota_auditor.min_observed_global_share
+                        )
+                    update_summary(
+                        current_step,
+                        metrics={
+                            'global_step': current_step,
+                            'global_micro_step': current_micro_step,
+                            'batch_time': batch_time.avg,
+                            'batch_time_data': batch_time_data.avg,
+                            'train_loss': losses.avg,
+                            **train_comp_logs,
+                            **quota_logs,
+                            'val_loss': eval_loss,
+                            'val_loss_linear': eval_loss_linear,
+                            'val_loss_seq2seq': eval_loss_seq2seq,
+                            'seq_acc': eval_seq_acc,
+                            'token_acc': eval_token_acc,
+                            'flat_acc': eval_flat_acc,
+                            'lr': optimizer.param_groups[0]['lr'],
+                            **gating_summary,
+                            **late_phase_metrics,
+                            **extra_eval_metrics,
+                            **lang_metrics,
+                        },
+                        filename=os.path.join(save_dir, 'logs.csv'),
+                        log_wandb=log_wandb,
+                    )
 
         end = time.time()
         if total_steps is not None and current_step >= total_steps:
             break
 
-    if accum_counter and (total_steps is None or current_step < total_steps):
-        if scaler is not None:
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
-        accum_counter = 0
-        current_step += 1
-        if late_phase_state is not None and late_phase_state["late_warmup_remaining"] > 0:
-            _apply_late_warmup_step(
-                late_phase_state=late_phase_state,
-                optimizer=optimizer,
-                current_step=current_step,
-                save_dir=save_dir,
-                log_wandb=log_wandb,
-            )
-        else:
-            scheduler.step()
-
-        _apply_step_phase_if_needed(
-            late_phase_state=late_phase_state,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            global_step=current_step,
-            global_micro_step=current_micro_step,
-            save_dir=save_dir,
-            log_wandb=log_wandb,
-            is_main_process=is_main_process,
-        )
-
-        if _stop_requested():
-            if distributed and dist.is_available() and dist.is_initialized():
-                ddp_sync_point("pre_signal_checkpoint", current_step, device)
+    # Unified partial accumulation window flush at epoch end!
+    if accum_window.has_pending and (total_steps is None or current_step < total_steps):
+        _flush_grad_window(is_partial=True)
+        if _distributed_stop_requested(device):
             if is_main_process:
                 tqdm.write(
                     f"Received {_REQUESTED_STOP_SIGNAL}; saving checkpoint at "
                     f"global_step={current_step}, global_micro_step={current_micro_step} and stopping."
                 )
-                _save_model_checkpoint(
-                    model=model,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    current_step=current_step,
-                    save_dir=save_dir,
-                    dataset_map_code_label=data_loader.dataset.map_code_label,
-                    global_micro_step=current_micro_step,
-                )
-            if distributed and dist.is_available() and dist.is_initialized():
-                ddp_sync_point("post_signal_checkpoint", current_step, device)
+            _save_full_checkpoint(write_step_file=True, filename="last.bin")
+
+    # Persist per-language, per-source, and per-family repeat accounting from JointStratifiedBatchSampler.
+    sampler_for_audit = (
+        train_sampler
+        if isinstance(train_sampler, JointStratifiedBatchSampler)
+        else (active_batch_sampler if isinstance(active_batch_sampler, JointStratifiedBatchSampler) else None)
+    )
+    if (
+        sampler_for_audit is not None
+        and sampler_for_audit.last_audit_report is not None
+        and save_dir is not None
+        and is_main_process
+    ):
+        atomic_write_json(
+            sampler_for_audit.last_audit_report.to_dict(),
+            os.path.join(save_dir, f"sampler_audit_epoch_{epoch}.json"),
+        )
 
     return current_step, current_micro_step
 
 
-@torch.no_grad
+@_no_grad_decorator
 def evaluate(
-        model: nn.Module,
-        data_loader: torch.utils.data.DataLoader,
-        loss_fn: nn.Module,
-        device: torch.device,
+        model: Any,
+        data_loader: Any,
+        loss_fn: Any,
+        device: Any,
         log_interval: int = 100,
         disallow_pad_inside_block: bool = False,
         disallow_zero_at_block_start: bool = False,
@@ -1577,259 +2905,568 @@ def evaluate(
         require_gold_num_codes: bool = False,
         compute_gating_metrics: bool = False,
         run_probe: bool = True,
+        *,
+        sync_distributed: bool = False,
+        free_decoder: Any = None,
+        eval_free_decoding: bool = False,
+        eval_teacher_forced_diagnostics: bool = True,
+        lookup: Any = None,
+        no_signal_policy: Any = None,
+        known_languages: Sequence[str] | None = None,
+        code_width: int | None = None,
+        slot_capacity: int | None = None,
+        is_full_validation: bool = True,
+        panel: FrozenValidationPanel | None = None,
+        return_full_dict: bool = False,
     ):
-    model = model.eval()
-    losses = Averager()
-    losses_linear = Averager()
-    losses_seq2seq = Averager()
+    """Evaluate model with true cross-rank aggregation, real flat-head logits,
+    explicit ``teacher_forced_*`` diagnostics, and optional free-decoding primary metrics.
 
-    token_accs = Averager()
-    seq_accs = Averager()
-    flat_accs = Averager()
+    Preserves the 8-tuple legacy return value when ``return_full_dict=False``.
+    """
+    rank, world_size = _get_rank_and_world()
+    use_dist_sync = bool(sync_distributed and _is_dist_initialized() and world_size > 1)
+
+    dataset = data_loader.dataset
+    formatter = getattr(dataset, "formatter", None)
+    map_code_label = getattr(dataset, "map_code_label", None)
+    index_to_code = (
+        {int(idx): str(code) for code, idx in map_code_label.items()}
+        if isinstance(map_code_label, Mapping)
+        else None
+    )
+    total_dataset_size = len(dataset) if hasattr(dataset, "__len__") else None
+    uses_dist_sampler = bool(
+        use_dist_sync
+        and getattr(data_loader, "sampler", None) is not None
+        and getattr(data_loader.sampler, "num_replicas", 1) > 1
+    )
+
+    # Build common ordered language keys across all ranks (C3)
+    local_langs = list(known_languages) if known_languages is not None else _collect_dataset_known_languages(dataset)
+    ordered_languages = _sync_known_languages_across_ranks(local_langs) if use_dist_sync else sorted(set(local_langs))
+
+    nb_blocks = int(slot_capacity or getattr(getattr(loss_fn, "loss_fn_seq2seq", None), "nb_blocks", 5))
+    block_size = int(code_width or getattr(getattr(loss_fn, "loss_fn_seq2seq", None), "block_size", 9))
+
+    loss_acc = DistributedMetricAccumulator(
+        lookup=lookup,
+        code_width=block_size,
+        slot_capacity=nb_blocks,
+        known_languages=ordered_languages,
+    )
+    flat_head_acc = FlatHeadMetricAccumulator(
+        threshold=0.5,
+        code_labels=index_to_code,
+    )
+    tf_diag_acc = TeacherForcedDiagnosticAccumulator()
+
+    # Exact numerator/denominator counters for cross-rank aggregation
+    loss_total_sum = 0.0
+    loss_linear_sum = 0.0
+    loss_seq2seq_sum = 0.0
+    loss_denom = 0
+
+    seq_correct_sum = 0.0
+    token_correct_sum = 0.0
+    legacy_flat_correct_sum = 0.0
+    acc_denom = 0
+
     gating_tp = 0
     gating_fp = 0
     gating_fn = 0
     gating_tn = 0
-    gate_lang_confusion: dict[str, dict[str, int]] = {}
     gate_gold1_fp = 0
     gate_gold1_total = 0
     gate_gold2_tp = 0
     gate_gold2_total = 0
-    block2_nonpad_rate = Averager()
-    block2_pad_start_rate = Averager()
-    formatter = getattr(data_loader.dataset, "formatter", None)
-    valid_block_token_ids = _build_valid_block_token_ids_from_dataset(data_loader.dataset) if constrain_to_valid_pst2 and valid_pst2_decode_mode == 'trie' else None
+    block2_nonpad_sum = 0.0
+    block2_nonpad_denom = 0
+    block2_pad_start_sum = 0.0
+    block2_pad_start_denom = 0
 
-    if hasattr(data_loader.dataset, "frame") and "pst2_2" in data_loader.dataset.frame.columns:
-        first_batch_size = getattr(data_loader, "batch_size", 32) or 32
-        raw_vals = data_loader.dataset.frame["pst2_2"].head(first_batch_size)
-        cleaned_vals = raw_vals.map(clean_target_value)
-        raw_counts = Counter("none" if v is None else ("float_nan" if isinstance(v, float) else "str") for v in raw_vals.tolist())
-        cleaned_counts = Counter("none" if v is None else "str" for v in cleaned_vals.tolist())
-        tqdm.write(f"  Eval PST2_2 first-batch dist raw={dict(raw_counts)} cleaned={dict(cleaned_counts)}")
-        if any(isinstance(v, str) and v.lower() == "nan" for v in cleaned_vals.tolist()):
-            raise AssertionError("cleaned pst2_2 contains literal 'nan' string")
+    # Per-language additive numerators/denominators over common ordered keys
+    lang_seq_sum: dict[str, float] = {lg: 0.0 for lg in ordered_languages}
+    lang_tok_sum: dict[str, float] = {lg: 0.0 for lg in ordered_languages}
+    lang_count: dict[str, int] = {lg: 0 for lg in ordered_languages}
+    gate_lang_confusion: dict[str, dict[str, int]] = {
+        lg: {"tp": 0, "fp": 0, "fn": 0, "tn": 0} for lg in ordered_languages
+    }
 
-    # Language-specific metrics tracking
-    lang_token_accs = {}
-    lang_seq_accs = {}
-    lang_counts = {}
+    valid_block_token_ids = (
+        _build_valid_block_token_ids_from_dataset(dataset)
+        if constrain_to_valid_pst2 and valid_pst2_decode_mode == 'trie'
+        else None
+    )
 
-    for batch_idx, batch in enumerate(data_loader):
-        input_ids = batch["input_ids"].to(device, non_blocking=True)
-        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-        targets_seq2seq = batch['targets_seq2seq'].to(device, non_blocking=True)
-        targets_linear = batch['targets_linear'].to(device, non_blocking=True)
-        gold_num_codes = batch.get('gold_num_codes')
-        if gold_num_codes is not None:
-            gold_num_codes = gold_num_codes.to(device, non_blocking=True)
-        elif require_gold_num_codes:
-            raise ValueError("gold_num_codes is required for evaluate(), but was not found in the batch.")
+    is_pst2_mixer_loss = bool(_HAS_TORCH and isinstance(loss_fn, PST2MixerLoss))
+    unwrapped_model = getattr(model, "module", model)
+    has_aux_heads = bool(
+        getattr(unwrapped_model, "abstention_head", None) is not None
+        or getattr(unwrapped_model, "count_head", None) is not None
+    )
 
-        # Prepare target as input for seq2seq model
-        target_seq2seq_input = targets_seq2seq[:, :-1]
-        target_mask, target_padding_mask = create_mask(target_seq2seq_input, PAD_IDX, device)
+    free_decode_batches: list[dict[str, Any]] = []
+    panel_id_set = set(panel.record_ids) if panel is not None else None
+    samples_seen = 0
 
-        # Forward pass
-        out_seq2seq, out_linear = model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            target=target_seq2seq_input,
-            target_mask=target_mask,
-            target_padding_mask=target_padding_mask,
-        )
+    with preserve_model_training_mode(model):
+        if hasattr(dataset, "frame") and "pst2_2" in dataset.frame.columns and rank == 0:
+            first_batch_size = getattr(data_loader, "batch_size", 32) or 32
+            raw_vals = dataset.frame["pst2_2"].head(first_batch_size)
+            cleaned_vals = raw_vals.map(clean_target_value)
+            raw_counts = Counter("none" if v is None else ("float_nan" if isinstance(v, float) else "str") for v in raw_vals.tolist())
+            cleaned_counts = Counter("none" if v is None else "str" for v in cleaned_vals.tolist())
+            tqdm.write(f"  Eval PST2_2 first-batch dist raw={dict(raw_counts)} cleaned={dict(cleaned_counts)}")
+            if any(isinstance(v, str) and v.lower() == "nan" for v in cleaned_vals.tolist()):
+                raise AssertionError("cleaned pst2_2 contains literal 'nan' string")
 
-        loss = loss_fn(
-            out_seq2seq=out_seq2seq,
-            out_linear=out_linear,
-            target_seq2seq=targets_seq2seq,
-            target_linear=targets_linear,
-            gold_num_codes=gold_num_codes,
+        for batch_idx, batch in enumerate(data_loader):
+            bs = int(batch["input_ids"].size(0))
+            valid_mask_list = compute_distributed_valid_mask(
+                bs,
+                samples_seen_before_batch=samples_seen,
+                rank=rank,
+                world_size=world_size if uses_dist_sampler else 1,
+                total_dataset_size=total_dataset_size if uses_dist_sampler else None,
+                explicit_valid_mask=batch.get("valid_mask"),
             )
-        loss_linear = loss_fn.loss_fn_linear(out_linear, targets_linear)
-        loss_seq2seq = loss_fn.loss_fn_seq2seq(out_seq2seq, targets_seq2seq, gold_num_codes=gold_num_codes)
+            samples_seen += bs
 
-        losses.update(loss.item(), out_seq2seq.size(0))
-        losses_linear.update(loss_linear.item(), out_seq2seq.size(0))
-        losses_seq2seq.update(loss_seq2seq.item(), out_seq2seq.size(0))
+            if panel_id_set is not None:
+                row_ids = batch.get("record_id", batch.get("row_id"))
+                if row_ids is not None:
+                    valid_mask_list = [
+                        bool(v and str(rid) in panel_id_set)
+                        for v, rid in zip(valid_mask_list, row_ids)
+                    ]
 
-        seq_acc, token_acc = order_invariant_accuracy(
-            output=out_seq2seq,
-            target=targets_seq2seq[:, 1:],
-            pad_idx=PAD_IDX,
-            nb_blocks=loss_fn.loss_fn_seq2seq.nb_blocks,
-            block_size=loss_fn.loss_fn_seq2seq.block_size,
-        )
-        seq_accs.update(seq_acc.item(), out_seq2seq.size(0))
-        token_accs.update(token_acc.item(), out_seq2seq.size(0))
+            valid_indices = [i for i, flag in enumerate(valid_mask_list) if flag]
+            n_valid = len(valid_indices)
+            if n_valid == 0:
+                continue
 
-        if os.getenv("METRIC_SANITY") == "1" and batch_idx == 0 and formatter is not None and getattr(data_loader.dataset, "map_code_label", None) is not None:
-            inv_key = data_loader.dataset.map_code_label
-            use_within_block_sep = bool(getattr(formatter, 'within_block_sep', None))
-            pred_with_bos = torch.cat([
-                torch.full((out_seq2seq.size(0), 1), BOS_IDX, device=out_seq2seq.device, dtype=torch.long),
-                out_seq2seq.argmax(dim=-1),
-            ], dim=1)
-            shown = 0
-            for i in range(out_seq2seq.size(0)):
-                sacc_i, tacc_i = order_invariant_accuracy(
-                    output=out_seq2seq[i:i+1],
-                    target=targets_seq2seq[i:i+1, 1:],
-                    pad_idx=PAD_IDX,
-                    nb_blocks=loss_fn.loss_fn_seq2seq.nb_blocks,
-                    block_size=loss_fn.loss_fn_seq2seq.block_size,
-                )
-                if tacc_i.item() >= 90.0 and sacc_i.item() < 100.0:
-                    pred_blocks = _extract_normalized_blocks_from_seq(pred_with_bos[i].detach().cpu().numpy(), formatter, inv_key, use_within_block_sep)
-                    gold_blocks = _extract_normalized_blocks_from_seq(targets_seq2seq[i].detach().cpu().numpy(), formatter, inv_key, use_within_block_sep)
-                    tqdm.write(f"  METRIC_SANITY idx={i} token_acc={tacc_i.item():.2f} seq_acc={sacc_i.item():.2f} flat_match={Counter(pred_blocks)==Counter(gold_blocks)} pred={pred_blocks} gold={gold_blocks}")
-                    shown += 1
-                    if shown >= 5:
-                        break
-
-        if gold_num_codes is not None:
-            pred_tokens = out_seq2seq.argmax(dim=-1)
-            block2_start = loss_fn.loss_fn_seq2seq.block_size
-            block2_end = block2_start + loss_fn.loss_fn_seq2seq.block_size
-            pred_block2_tokens = pred_tokens[:, block2_start:block2_end]
-            pred_block2_nonpad = (pred_block2_tokens != PAD_IDX).any(dim=1)
-            gold_has2 = gold_num_codes >= 2
-            if gold_has2.any():
-                block2_nonpad_rate.update(pred_block2_nonpad[gold_has2].float().mean().item(), gold_has2.sum().item())
-                block2_pad_start = pred_tokens[:, block2_start] == PAD_IDX
-                block2_pad_start_rate.update(block2_pad_start[gold_has2].float().mean().item(), gold_has2.sum().item())
-
-            gate_gold1_total += int((gold_num_codes == 1).sum().item())
-            gate_gold1_fp += int((pred_block2_nonpad & (gold_num_codes == 1)).sum().item())
-            gate_gold2_total += int((gold_has2).sum().item())
-            gate_gold2_tp += int((pred_block2_nonpad & gold_has2).sum().item())
-        
-        # Track language-specific accuracies
-        langs = batch.get('lang', None)
-        if langs is not None:
-            # If langs is a list of strings (not batched into a tensor)
-            for i, lang in enumerate(langs):
-                if lang not in lang_token_accs:
-                    lang_token_accs[lang] = Averager()
-                    lang_seq_accs[lang] = Averager()
-                    lang_counts[lang] = 0
-                
-                # Compute per-sample accuracy
-                sample_seq_acc, sample_token_acc = order_invariant_accuracy(
-                    output=out_seq2seq[i:i+1],
-                    target=targets_seq2seq[i:i+1, 1:],
-                    pad_idx=PAD_IDX,
-                    nb_blocks=loss_fn.loss_fn_seq2seq.nb_blocks,
-                    block_size=loss_fn.loss_fn_seq2seq.block_size,
-                )
-                lang_token_accs[lang].update(sample_token_acc.item(), 1)
-                lang_seq_accs[lang].update(sample_seq_acc.item(), 1)
-                lang_counts[lang] += 1
-
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            targets_seq2seq = batch['targets_seq2seq'].to(device, non_blocking=True)
+            targets_linear = batch['targets_linear'].to(device, non_blocking=True)
+            gold_num_codes = batch.get('gold_num_codes')
             if gold_num_codes is not None:
-                for i, lang in enumerate(langs):
-                    if lang not in gate_lang_confusion:
-                        gate_lang_confusion[lang] = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
-                    gold_has2_lang = bool(gold_num_codes[i].item() >= 2)
-                    pred_has2_lang = bool(pred_block2_nonpad[i].item())
-                    if pred_has2_lang and gold_has2_lang:
-                        gate_lang_confusion[lang]["tp"] += 1
-                    elif pred_has2_lang and not gold_has2_lang:
-                        gate_lang_confusion[lang]["fp"] += 1
-                    elif (not pred_has2_lang) and gold_has2_lang:
-                        gate_lang_confusion[lang]["fn"] += 1
-                    else:
-                        gate_lang_confusion[lang]["tn"] += 1
+                gold_num_codes = gold_num_codes.to(device, non_blocking=True)
+            elif require_gold_num_codes:
+                raise ValueError("gold_num_codes is required for evaluate(), but was not found in the batch.")
+            occ_loss_mask = batch.get("occupational_loss_mask")
+            if occ_loss_mask is not None and torch.is_tensor(occ_loss_mask):
+                occ_loss_mask = occ_loss_mask.to(device, non_blocking=True)
+            abstention_target = batch.get("abstention_target")
+            if abstention_target is not None and torch.is_tensor(abstention_target):
+                abstention_target = abstention_target.to(device, non_blocking=True)
 
-        # Flat accuracy (seq2seq): first two blocks, order-invariant, normalized
-        if formatter is not None and getattr(data_loader.dataset, "map_code_label", None) is not None:
-            inv_key = data_loader.dataset.map_code_label
-            use_within_block_sep = bool(getattr(formatter, 'within_block_sep', None))
-            pred_with_bos = torch.cat(
-                [
-                    torch.full((out_seq2seq.size(0), 1), BOS_IDX, device=out_seq2seq.device, dtype=torch.long),
-                    out_seq2seq.argmax(dim=-1),
-                ],
-                dim=1,
-            )
-            acc_flat = _flat_accuracy_from_seq2seq(
-                pred_with_bos,
-                targets_seq2seq,
-                formatter,
-                inv_key,
-                use_within_block_sep,
-            )
-            flat_accs.update(acc_flat, out_seq2seq.size(0))
-        else:
-            preds_linear = torch.sigmoid(out_linear) > 0.5
-            preds_linear = preds_linear.float().cpu()
-            acc_flat = accuracy_score(preds_linear, targets_linear.cpu()) * 100.0
-            flat_accs.update(acc_flat, preds_linear.size(0))
+            target_seq2seq_input = targets_seq2seq[:, :-1]
+            target_mask, target_padding_mask = create_mask(target_seq2seq_input, PAD_IDX, device)
 
-        if compute_gating_metrics:
-            if formatter is None:
-                raise ValueError("compute_gating_metrics=True requires dataset.formatter to be present.")
-            if gold_num_codes is None:
-                raise ValueError("compute_gating_metrics=True requires gold_num_codes in the batch.")
-            decode_max_num_codes = min(2, formatter.max_num_codes)
-            zero_idx = formatter.map_char_idx.get('0') if hasattr(formatter, "map_char_idx") else None
-            outputs = mixer_greedy_decode(
-                model=model,
-                descr=input_ids,
-                input_attention_mask=attention_mask,
-                device=device,
-                max_len=formatter.max_seq_len,
-                start_symbol=BOS_IDX,
+            if has_aux_heads and is_pst2_mixer_loss:
+                out_seq2seq, out_linear, aux = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    target=target_seq2seq_input,
+                    target_mask=target_mask,
+                    target_padding_mask=target_padding_mask,
+                    return_aux=True,
+                )
+            else:
+                out_seq2seq, out_linear = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    target=target_seq2seq_input,
+                    target_mask=target_mask,
+                    target_padding_mask=target_padding_mask,
+                )
+                aux = {}
+
+            # Slice to valid (non-padded) rows for exact loss & metric accounting
+            valid_idx_t = torch.tensor(valid_indices, device=device, dtype=torch.long)
+            v_out_s2s = out_seq2seq.index_select(0, valid_idx_t)
+            v_out_lin = out_linear.index_select(0, valid_idx_t)
+            v_tgt_s2s = targets_seq2seq.index_select(0, valid_idx_t)
+            v_tgt_lin = targets_linear.index_select(0, valid_idx_t)
+            v_gold_n = gold_num_codes.index_select(0, valid_idx_t) if gold_num_codes is not None else None
+            v_occ_mask = occ_loss_mask.index_select(0, valid_idx_t) if occ_loss_mask is not None else None
+            v_abs_tgt = abstention_target.index_select(0, valid_idx_t) if abstention_target is not None else None
+            v_count_logits = (
+                aux["count_logits"].index_select(0, valid_idx_t)
+                if aux.get("count_logits") is not None
+                else None
+            )
+            v_abs_logits = (
+                aux["abstention_logits"].index_select(0, valid_idx_t)
+                if aux.get("abstention_logits") is not None
+                else None
+            )
+
+            if is_pst2_mixer_loss:
+                loss_val, comp_info = loss_fn(
+                    out_seq2seq=v_out_s2s,
+                    out_linear=v_out_lin,
+                    target_seq2seq=v_tgt_s2s,
+                    target_linear=v_tgt_lin,
+                    gold_num_codes=v_gold_n,
+                    occupational_loss_mask=v_occ_mask,
+                    count_logits=v_count_logits,
+                    abstention_logits=v_abs_logits,
+                    abstention_target=v_abs_tgt,
+                    return_components=True,
+                )
+                l_total = float(loss_val.item())
+                l_lin = float(comp_info["flat"])
+                l_s2s = float(comp_info["seq2seq"])
+            else:
+                loss_val = loss_fn(
+                    out_seq2seq=v_out_s2s,
+                    out_linear=v_out_lin,
+                    target_seq2seq=v_tgt_s2s,
+                    target_linear=v_tgt_lin,
+                    gold_num_codes=v_gold_n,
+                )
+                l_total = float(loss_val.item())
+                l_lin = float(loss_fn.loss_fn_linear(v_out_lin, v_tgt_lin).item())
+                l_s2s = float(loss_fn.loss_fn_seq2seq(v_out_s2s, v_tgt_s2s, gold_num_codes=v_gold_n).item())
+
+            loss_total_sum += l_total * n_valid
+            loss_linear_sum += l_lin * n_valid
+            loss_seq2seq_sum += l_s2s * n_valid
+            loss_denom += n_valid
+            loss_acc.update_loss("val_loss", l_total, n_valid, is_mean=True)
+            loss_acc.update_loss("val_loss_linear", l_lin, n_valid, is_mean=True)
+            loss_acc.update_loss("val_loss_seq2seq", l_s2s, n_valid, is_mean=True)
+
+            # Real flat-head logits evaluation (C1)
+            flat_valid_mask = (
+                v_occ_mask.detach().cpu().tolist()
+                if v_occ_mask is not None
+                else [True] * n_valid
+            )
+            flat_head_acc.update(
+                v_out_lin,
+                v_tgt_lin,
+                valid_mask=flat_valid_mask,
+                code_labels=index_to_code,
+            )
+
+            # Explicitly named teacher_forced_* diagnostics (C1)
+            if eval_teacher_forced_diagnostics:
+                tf_diag_acc.update(
+                    v_out_s2s,
+                    v_tgt_s2s[:, 1:],
+                    pad_idx=PAD_IDX,
+                    nb_blocks=nb_blocks,
+                    block_size=block_size,
+                    valid_mask=flat_valid_mask,
+                    has_bos=False,
+                    include_legacy_first2_diagnostic=True,
+                )
+
+            seq_acc, token_acc = order_invariant_accuracy(
+                output=v_out_s2s,
+                target=v_tgt_s2s[:, 1:],
                 pad_idx=PAD_IDX,
-                block_size=formatter.block_size,
-                max_num_codes=decode_max_num_codes,
-                disallow_pad_inside_block=disallow_pad_inside_block,
-                disallow_zero_at_block_start=disallow_zero_at_block_start,
-                zero_idx=zero_idx,
-                constrain_to_valid_blocks=bool(valid_block_token_ids),
-                valid_block_token_ids=valid_block_token_ids,
+                nb_blocks=nb_blocks,
+                block_size=block_size,
             )
-            preds_seq = outputs[0].cpu().numpy()
-            block2_start = 1 + formatter.block_size
-            block2_tokens = preds_seq[:, block2_start:block2_start + formatter.block_size]
-            pred_has2 = (block2_tokens != PAD_IDX).any(axis=1)
-            gold_has2 = (gold_num_codes >= 2).detach().cpu().numpy()
-            gating_tp += int((pred_has2 & gold_has2).sum())
-            gating_fn += int((~pred_has2 & gold_has2).sum())
-            gating_fp += int((pred_has2 & ~gold_has2).sum())
-            gating_tn += int((~pred_has2 & ~gold_has2).sum())
+            seq_correct_sum += float(seq_acc.item()) * n_valid
+            token_correct_sum += float(token_acc.item()) * n_valid
+            acc_denom += n_valid
 
-        if os.getenv("LOSS_DIAGNOSTICS") == "1" and gold_num_codes is not None:
-            is_main = not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0
-            if is_main:
+            if v_gold_n is not None:
+                pred_tokens = v_out_s2s.argmax(dim=-1)
+                block2_start = block_size
+                block2_end = block2_start + block_size
+                pred_block2_tokens = pred_tokens[:, block2_start:block2_end]
+                pred_block2_nonpad = (pred_block2_tokens != PAD_IDX).any(dim=1)
+                gold_has2 = v_gold_n >= 2
+                n_gold2 = int(gold_has2.sum().item())
+                if n_gold2 > 0:
+                    block2_nonpad_sum += float(pred_block2_nonpad[gold_has2].float().sum().item())
+                    block2_nonpad_denom += n_gold2
+                    block2_pad_start = pred_tokens[:, block2_start] == PAD_IDX
+                    block2_pad_start_sum += float(block2_pad_start[gold_has2].float().sum().item())
+                    block2_pad_start_denom += n_gold2
+
+                gate_gold1_total += int((v_gold_n == 1).sum().item())
+                gate_gold1_fp += int((pred_block2_nonpad & (v_gold_n == 1)).sum().item())
+                gate_gold2_total += n_gold2
+                gate_gold2_tp += int((pred_block2_nonpad & gold_has2).sum().item())
+
+            langs = batch.get('lang', None)
+            if langs is not None:
+                valid_langs = [str(langs[i]) for i in valid_indices]
+                for local_i, lang in enumerate(valid_langs):
+                    if lang not in lang_count:
+                        lang_seq_sum[lang] = 0.0
+                        lang_tok_sum[lang] = 0.0
+                        lang_count[lang] = 0
+                        gate_lang_confusion[lang] = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+                    sample_seq_acc, sample_token_acc = order_invariant_accuracy(
+                        output=v_out_s2s[local_i:local_i+1],
+                        target=v_tgt_s2s[local_i:local_i+1, 1:],
+                        pad_idx=PAD_IDX,
+                        nb_blocks=nb_blocks,
+                        block_size=block_size,
+                    )
+                    lang_seq_sum[lang] += float(sample_seq_acc.item())
+                    lang_tok_sum[lang] += float(sample_token_acc.item())
+                    lang_count[lang] += 1
+
+                    if v_gold_n is not None:
+                        gold_has2_lang = bool(v_gold_n[local_i].item() >= 2)
+                        pred_has2_lang = bool(pred_block2_nonpad[local_i].item())
+                        if pred_has2_lang and gold_has2_lang:
+                            gate_lang_confusion[lang]["tp"] += 1
+                        elif pred_has2_lang and not gold_has2_lang:
+                            gate_lang_confusion[lang]["fp"] += 1
+                        elif (not pred_has2_lang) and gold_has2_lang:
+                            gate_lang_confusion[lang]["fn"] += 1
+                        else:
+                            gate_lang_confusion[lang]["tn"] += 1
+
+            # Legacy flat_acc (preserved for backward compatibility; real flat head is in flat_head_*)
+            if formatter is not None and map_code_label is not None:
+                use_within_block_sep = bool(getattr(formatter, 'within_block_sep', None))
+                pred_with_bos = torch.cat(
+                    [
+                        torch.full((v_out_s2s.size(0), 1), BOS_IDX, device=v_out_s2s.device, dtype=torch.long),
+                        v_out_s2s.argmax(dim=-1),
+                    ],
+                    dim=1,
+                )
+                acc_flat = _flat_accuracy_from_seq2seq(
+                    pred_with_bos,
+                    v_tgt_s2s,
+                    formatter,
+                    map_code_label,
+                    use_within_block_sep,
+                )
+                legacy_flat_correct_sum += float(acc_flat) * n_valid
+            elif accuracy_score is not None:
+                preds_linear = (torch.sigmoid(v_out_lin) > 0.5).float().cpu()
+                acc_flat = accuracy_score(preds_linear, v_tgt_lin.cpu()) * 100.0
+                legacy_flat_correct_sum += float(acc_flat) * n_valid
+
+            if compute_gating_metrics:
+                if formatter is None:
+                    raise ValueError("compute_gating_metrics=True requires dataset.formatter to be present.")
+                if v_gold_n is None:
+                    raise ValueError("compute_gating_metrics=True requires gold_num_codes in the batch.")
+                decode_max_num_codes = min(2, formatter.max_num_codes)
+                zero_idx = formatter.map_char_idx.get('0') if hasattr(formatter, "map_char_idx") else None
+                outputs = mixer_greedy_decode(
+                    model=model,
+                    descr=input_ids.index_select(0, valid_idx_t),
+                    input_attention_mask=attention_mask.index_select(0, valid_idx_t),
+                    device=device,
+                    max_len=formatter.max_seq_len,
+                    start_symbol=BOS_IDX,
+                    pad_idx=PAD_IDX,
+                    block_size=formatter.block_size,
+                    max_num_codes=decode_max_num_codes,
+                    disallow_pad_inside_block=disallow_pad_inside_block,
+                    disallow_zero_at_block_start=disallow_zero_at_block_start,
+                    zero_idx=zero_idx,
+                    constrain_to_valid_blocks=bool(valid_block_token_ids),
+                    valid_block_token_ids=valid_block_token_ids,
+                )
+                preds_seq = outputs[0].cpu().numpy()
+                block2_start_g = 1 + formatter.block_size
+                block2_tokens_g = preds_seq[:, block2_start_g:block2_start_g + formatter.block_size]
+                pred_has2 = (block2_tokens_g != PAD_IDX).any(axis=1)
+                gold_has2_np = (v_gold_n >= 2).detach().cpu().numpy()
+                gating_tp += int((pred_has2 & gold_has2_np).sum())
+                gating_fn += int((~pred_has2 & gold_has2_np).sum())
+                gating_fp += int((pred_has2 & ~gold_has2_np).sum())
+                gating_tn += int((~pred_has2 & ~gold_has2_np).sum())
+
+            if eval_free_decoding and free_decoder is not None:
+                # Retain lightweight CPU batch reference with exact valid_mask for free decoding
+                fd_batch = dict(batch)
+                fd_batch["valid_mask"] = valid_mask_list
+                if "true_codes" not in fd_batch and formatter is not None:
+                    use_sep = bool(getattr(formatter, "within_block_sep", None))
+                    fd_batch["true_codes"] = [
+                        tuple(
+                            formatter.parse_pred_codes(targets_seq2seq[i].detach().cpu().numpy())
+                            if hasattr(formatter, "parse_pred_codes")
+                            else _extract_normalized_blocks_from_seq(
+                                targets_seq2seq[i].detach().cpu().numpy(),
+                                formatter,
+                                map_code_label or {},
+                                use_sep,
+                            )
+                        )
+                        for i in range(bs)
+                    ]
+                free_decode_batches.append(fd_batch)
+
+            if os.getenv("LOSS_DIAGNOSTICS") == "1" and v_gold_n is not None and rank == 0:
                 output_path = os.getenv("LOSS_DIAGNOSTICS_PATH", "loss_debug_report.md")
                 _run_loss_controlled_experiment(
                     loss_fn_seq2seq=loss_fn.loss_fn_seq2seq,
-                    out_seq2seq=out_seq2seq,
-                    targets_seq2seq=targets_seq2seq,
-                    gold_num_codes=gold_num_codes,
+                    out_seq2seq=v_out_s2s,
+                    targets_seq2seq=v_tgt_s2s,
+                    gold_num_codes=v_gold_n,
                     output_path=output_path,
                 )
 
-        if batch_idx % log_interval == 0:
-            tqdm.write(f'  Eval Batch {batch_idx + 1}/{len(data_loader)} | '
-                       f'Seq Acc: {seq_accs.avg:.2f}% | '
-                       f'Token Acc: {token_accs.avg:.2f}% | '
-                       f'Flat Acc: {flat_accs.avg:.2f}% | '
-                       f'Val Loss: {losses.avg:.6f}')
+            if batch_idx % log_interval == 0 and rank == 0:
+                cur_loss = loss_total_sum / max(1, loss_denom)
+                cur_seq = seq_correct_sum / max(1, acc_denom)
+                cur_tok = token_correct_sum / max(1, acc_denom)
+                cur_flat = legacy_flat_correct_sum / max(1, acc_denom)
+                tqdm.write(f'  Eval Batch {batch_idx + 1}/{len(data_loader)} | '
+                           f'Seq Acc: {cur_seq:.2f}% | '
+                           f'Token Acc: {cur_tok:.2f}% | '
+                           f'Flat Acc: {cur_flat:.2f}% | '
+                           f'Val Loss: {cur_loss:.6f}')
 
-    if run_probe:
-        _run_pst2_eval_probe(
-            model=model,
-            data_loader=data_loader,
-            device=device,
-            sample_size=200,
-            seed=42,
-            disallow_pad_inside_block=disallow_pad_inside_block,
-            disallow_zero_at_block_start=disallow_zero_at_block_start,
-            constrain_to_valid_pst2=constrain_to_valid_pst2,
-            valid_pst2_decode_mode=valid_pst2_decode_mode,
-        )
+        # True cross-rank reduction of ALL numerators & denominators BEFORE ratios (C3)
+        if use_dist_sync:
+            scalar_vec = torch.tensor(
+                [
+                    loss_total_sum,
+                    loss_linear_sum,
+                    loss_seq2seq_sum,
+                    float(loss_denom),
+                    seq_correct_sum,
+                    token_correct_sum,
+                    legacy_flat_correct_sum,
+                    float(acc_denom),
+                    float(gating_tp),
+                    float(gating_fp),
+                    float(gating_fn),
+                    float(gating_tn),
+                    float(gate_gold1_fp),
+                    float(gate_gold1_total),
+                    float(gate_gold2_tp),
+                    float(gate_gold2_total),
+                    block2_nonpad_sum,
+                    float(block2_nonpad_denom),
+                    block2_pad_start_sum,
+                    float(block2_pad_start_denom),
+                ],
+                device=device,
+                dtype=torch.float64,
+            )
+            dist.all_reduce(scalar_vec, op=dist.ReduceOp.SUM)
+            (
+                loss_total_sum,
+                loss_linear_sum,
+                loss_seq2seq_sum,
+                loss_denom_f,
+                seq_correct_sum,
+                token_correct_sum,
+                legacy_flat_correct_sum,
+                acc_denom_f,
+                gating_tp_f,
+                gating_fp_f,
+                gating_fn_f,
+                gating_tn_f,
+                gate_gold1_fp_f,
+                gate_gold1_total_f,
+                gate_gold2_tp_f,
+                gate_gold2_total_f,
+                block2_nonpad_sum,
+                block2_nonpad_denom_f,
+                block2_pad_start_sum,
+                block2_pad_start_denom_f,
+            ) = scalar_vec.tolist()
+            loss_denom = int(round(loss_denom_f))
+            acc_denom = int(round(acc_denom_f))
+            gating_tp = int(round(gating_tp_f))
+            gating_fp = int(round(gating_fp_f))
+            gating_fn = int(round(gating_fn_f))
+            gating_tn = int(round(gating_tn_f))
+            gate_gold1_fp = int(round(gate_gold1_fp_f))
+            gate_gold1_total = int(round(gate_gold1_total_f))
+            gate_gold2_tp = int(round(gate_gold2_tp_f))
+            gate_gold2_total = int(round(gate_gold2_total_f))
+            block2_nonpad_denom = int(round(block2_nonpad_denom_f))
+            block2_pad_start_denom = int(round(block2_pad_start_denom_f))
+
+            # Common ordered language keys across all ranks (including zeros for absent langs!)
+            all_lang_keys = _sync_known_languages_across_ranks(list(lang_count.keys()))
+            if all_lang_keys:
+                lang_tensor = torch.tensor(
+                    [
+                        [
+                            float(lang_seq_sum.get(lg, 0.0)),
+                            float(lang_tok_sum.get(lg, 0.0)),
+                            float(lang_count.get(lg, 0)),
+                            float(gate_lang_confusion.get(lg, {}).get("tp", 0)),
+                            float(gate_lang_confusion.get(lg, {}).get("fp", 0)),
+                            float(gate_lang_confusion.get(lg, {}).get("fn", 0)),
+                            float(gate_lang_confusion.get(lg, {}).get("tn", 0)),
+                        ]
+                        for lg in all_lang_keys
+                    ],
+                    device=device,
+                    dtype=torch.float64,
+                )
+                dist.all_reduce(lang_tensor, op=dist.ReduceOp.SUM)
+                reduced_rows = lang_tensor.tolist()
+                lang_seq_sum = {lg: reduced_rows[i][0] for i, lg in enumerate(all_lang_keys)}
+                lang_tok_sum = {lg: reduced_rows[i][1] for i, lg in enumerate(all_lang_keys)}
+                lang_count = {lg: int(round(reduced_rows[i][2])) for i, lg in enumerate(all_lang_keys)}
+                gate_lang_confusion = {
+                    lg: {
+                        "tp": int(round(reduced_rows[i][3])),
+                        "fp": int(round(reduced_rows[i][4])),
+                        "fn": int(round(reduced_rows[i][5])),
+                        "tn": int(round(reduced_rows[i][6])),
+                    }
+                    for i, lg in enumerate(all_lang_keys)
+                }
+
+            flat_head_acc = flat_head_acc.sync_distributed()
+            if eval_teacher_forced_diagnostics:
+                tf_diag_acc = tf_diag_acc.sync_distributed()
+
+        # Optional free-decoding primary validation pass (C1/C4)
+        free_decode_report: EvaluationReport | None = None
+        if eval_free_decoding and free_decoder is not None:
+            free_decode_report = run_free_decoding_evaluation(
+                batches=free_decode_batches,
+                decoder=free_decoder,
+                model=unwrapped_model,
+                device=device,
+                no_signal_policy=no_signal_policy,
+                lookup=lookup,
+                code_width=block_size,
+                slot_capacity=nb_blocks,
+                known_languages=ordered_languages,
+                flat_head_code_labels=index_to_code,
+                sync_distributed=use_dist_sync,
+                is_full_validation=is_full_validation,
+                panel=panel,
+            )
+
+        if run_probe and rank == 0:
+            _run_pst2_eval_probe(
+                model=model,
+                data_loader=data_loader,
+                device=device,
+                sample_size=200,
+                seed=42,
+                disallow_pad_inside_block=disallow_pad_inside_block,
+                disallow_zero_at_block_start=disallow_zero_at_block_start,
+                constrain_to_valid_pst2=constrain_to_valid_pst2,
+                valid_pst2_decode_mode=valid_pst2_decode_mode,
+            )
+
+    eval_loss_avg = loss_total_sum / max(1, loss_denom)
+    eval_loss_linear_avg = loss_linear_sum / max(1, loss_denom)
+    eval_loss_seq2seq_avg = loss_seq2seq_sum / max(1, loss_denom)
+    eval_seq_acc_avg = seq_correct_sum / max(1, acc_denom)
+    eval_token_acc_avg = token_correct_sum / max(1, acc_denom)
+    eval_flat_acc_avg = legacy_flat_correct_sum / max(1, acc_denom)
 
     precision = gating_tp / (gating_tp + gating_fp) if (gating_tp + gating_fp) else 0.0
     recall = gating_tp / (gating_tp + gating_fn) if (gating_tp + gating_fn) else 0.0
@@ -1843,18 +3480,18 @@ def evaluate(
         "gating_fn": gating_fn,
         "gating_tn": gating_tn,
     } if compute_gating_metrics else None
-    
-    # Build language-specific metrics dictionary
-    lang_metrics = {}
-    for lang in sorted(lang_token_accs.keys()):
-        lang_metrics[f'seq_acc_{lang}'] = lang_seq_accs[lang].avg
-        lang_metrics[f'token_acc_{lang}'] = lang_token_accs[lang].avg
-        lang_metrics[f'count_{lang}'] = lang_counts[lang]
 
-    if block2_nonpad_rate.count > 0:
-        lang_metrics["block2_nonpad_rate_gold2"] = block2_nonpad_rate.avg
-    if block2_pad_start_rate.count > 0:
-        lang_metrics["block2_pad_start_rate_gold2"] = block2_pad_start_rate.avg
+    lang_metrics: dict[str, Any] = {}
+    for lang in sorted(lang_count.keys()):
+        cnt = lang_count[lang]
+        lang_metrics[f'seq_acc_{lang}'] = (lang_seq_sum[lang] / cnt) if cnt > 0 else 0.0
+        lang_metrics[f'token_acc_{lang}'] = (lang_tok_sum[lang] / cnt) if cnt > 0 else 0.0
+        lang_metrics[f'count_{lang}'] = cnt
+
+    if block2_nonpad_denom > 0:
+        lang_metrics["block2_nonpad_rate_gold2"] = block2_nonpad_sum / block2_nonpad_denom
+    if block2_pad_start_denom > 0:
+        lang_metrics["block2_pad_start_rate_gold2"] = block2_pad_start_sum / block2_pad_start_denom
     if gate_gold1_total > 0:
         lang_metrics["gate_fp_rate_gold1"] = gate_gold1_fp / gate_gold1_total
     if gate_gold2_total > 0:
@@ -1871,7 +3508,44 @@ def evaluate(
         lang_metrics[f"gate_recall_{lang}"] = recall_lang
         lang_metrics[f"gate_f1_{lang}"] = f1_lang
 
-    return losses.avg, losses_linear.avg, losses_seq2seq.avg, seq_accs.avg, token_accs.avg, flat_accs.avg, gating_metrics, lang_metrics
+    if return_full_dict:
+        extra_metrics: dict[str, Any] = {}
+        flat_summary = flat_head_acc.compute()
+        for k, v in flat_summary.items():
+            if isinstance(v, (int, float)):
+                extra_metrics[f"flat_head_{k}"] = v
+        if eval_teacher_forced_diagnostics:
+            tf_summary = tf_diag_acc.compute()
+            for k, v in tf_summary.items():
+                if isinstance(v, (int, float)):
+                    extra_metrics[k] = v
+        if free_decode_report is not None:
+            for k, v in free_decode_report.flat_summary().items():
+                if isinstance(v, (int, float)):
+                    extra_metrics[k] = v
+        return {
+            "val_loss": eval_loss_avg,
+            "val_loss_linear": eval_loss_linear_avg,
+            "val_loss_seq2seq": eval_loss_seq2seq_avg,
+            "seq_acc": eval_seq_acc_avg,
+            "token_acc": eval_token_acc_avg,
+            "flat_acc": eval_flat_acc_avg,
+            "gating_metrics": gating_metrics,
+            "lang_metrics": lang_metrics,
+            "extra_metrics": extra_metrics,
+            "free_decode_report": free_decode_report,
+        }
+
+    return (
+        eval_loss_avg,
+        eval_loss_linear_avg,
+        eval_loss_seq2seq_avg,
+        eval_seq_acc_avg,
+        eval_token_acc_avg,
+        eval_flat_acc_avg,
+        gating_metrics,
+        lang_metrics,
+    )
 
 
 @dataclass
@@ -2203,9 +3877,9 @@ def _build_valid_block_token_ids_from_dataset(dataset) -> list[list[int]] | None
 
 
 def _run_pst2_eval_probe(
-        model: nn.Module,
-        data_loader: torch.utils.data.DataLoader,
-        device: torch.device,
+        model: Any,
+        data_loader: Any,
+        device: Any,
         sample_size: int = 200,
         seed: int = 42,
         disallow_pad_inside_block: bool = False,
@@ -2214,27 +3888,28 @@ def _run_pst2_eval_probe(
         valid_pst2_decode_mode: str = 'trie',
 ) -> None:
     strict_probe = os.getenv("STRICT_PROBE") == "1"
-    try:
-        _run_pst2_eval_probe_inner(
-            model=model,
-            data_loader=data_loader,
-            device=device,
-            sample_size=sample_size,
-            seed=seed,
-            disallow_pad_inside_block=disallow_pad_inside_block,
-            disallow_zero_at_block_start=disallow_zero_at_block_start,
-            constrain_to_valid_pst2=constrain_to_valid_pst2,
-            valid_pst2_decode_mode=valid_pst2_decode_mode,
-        )
-    except Exception as exc:
-        rank = 0
-        if dist.is_available() and dist.is_initialized():
-            rank = dist.get_rank()
-        if rank == 0:
-            print(f'PST2 eval probe failed: {exc}')
-        if strict_probe:
-            raise
-        return
+    with preserve_model_training_mode(model):
+        try:
+            _run_pst2_eval_probe_inner(
+                model=model,
+                data_loader=data_loader,
+                device=device,
+                sample_size=sample_size,
+                seed=seed,
+                disallow_pad_inside_block=disallow_pad_inside_block,
+                disallow_zero_at_block_start=disallow_zero_at_block_start,
+                constrain_to_valid_pst2=constrain_to_valid_pst2,
+                valid_pst2_decode_mode=valid_pst2_decode_mode,
+            )
+        except Exception as exc:
+            rank = 0
+            if _is_dist_initialized():
+                rank = dist.get_rank()
+            if rank == 0:
+                print(f'PST2 eval probe failed: {exc}')
+            if strict_probe:
+                raise
+            return
 
 
 def _run_pst2_eval_probe_inner(
@@ -2278,7 +3953,42 @@ def _run_pst2_eval_probe_inner(
     use_within_block_sep = bool(getattr(formatter, 'within_block_sep', None))
 
     model_to_decode = model.module if hasattr(model, 'module') else model
-    model_to_decode.eval()
+    with preserve_model_training_mode(model_to_decode):
+        _run_pst2_eval_probe_body(
+            model_to_decode=model_to_decode,
+            dataset=dataset,
+            formatter=formatter,
+            eligible_positions=eligible_positions,
+            single_positions=single_positions,
+            inv_key=inv_key,
+            use_within_block_sep=use_within_block_sep,
+            device=device,
+            sample_size=sample_size,
+            seed=seed,
+            disallow_pad_inside_block=disallow_pad_inside_block,
+            disallow_zero_at_block_start=disallow_zero_at_block_start,
+            constrain_to_valid_pst2=constrain_to_valid_pst2,
+            valid_pst2_decode_mode=valid_pst2_decode_mode,
+        )
+
+
+def _run_pst2_eval_probe_body(
+        *,
+        model_to_decode: Any,
+        dataset: Any,
+        formatter: Any,
+        eligible_positions: list[int],
+        single_positions: list[int],
+        inv_key: dict,
+        use_within_block_sep: bool,
+        device: Any,
+        sample_size: int,
+        seed: int,
+        disallow_pad_inside_block: bool,
+        disallow_zero_at_block_start: bool,
+        constrain_to_valid_pst2: bool,
+        valid_pst2_decode_mode: str,
+) -> None:
     valid_block_token_ids = _build_valid_block_token_ids_from_dataset(dataset) if constrain_to_valid_pst2 and valid_pst2_decode_mode == 'trie' else None
 
     examples_a: list[_PST2ProbeRow] = []
@@ -2650,12 +4360,12 @@ def _run_pst2_eval_probe_inner(
 
 def train(
         model: Seq2SeqMixerOccCANINE,
-        data_loaders: dict[str, torch.utils.data.DataLoader], # TODO split or use dataclass
-        train_sampler: torch.utils.data.Sampler | None = None,
+        data_loaders: dict[str, Any], # TODO split or use dataclass
+        train_sampler: Any | None = None,
         loss_fn: LossMixer = None,
-        optimizer: torch.optim.Optimizer = None,
-        device: torch.device = None,
-        scheduler: torch.optim.lr_scheduler.LRScheduler = None,
+        optimizer: Any = None,
+        device: Any = None,
+        scheduler: Any = None,
         save_dir: str = None,
         total_steps: int = None,
         current_step: int = 0,
@@ -2698,21 +4408,59 @@ def train(
         use_gold_num_codes_loss: bool = False,
         balanced_language_sampling: bool = False,
         balanced_language_debug_batches: int = 0,
+        *,
+        input_profile: str | InputProfile | None = None,
+        bypass_min_double_replacement: bool = False,
+        resume_checkpoint_state: Mapping[str, Any] | None = None,
+        split_fingerprint: str | None = None,
+        artifact_manifest: Any = None,
+        free_decoder: Any = None,
+        eval_free_decoding: bool = False,
+        eval_teacher_forced_diagnostics: bool = True,
+        frozen_val_panel: FrozenValidationPanel | None = None,
+        full_val_interval: int | None = None,
+        primary_val_metric: str | None = None,
+        lookup: Any = None,
+        no_signal_policy: Any = None,
+        log_encoder_grad_contributions: bool = False,
+        grad_contrib_log_interval: int = 500,
+        known_eval_languages: Sequence[str] | None = None,
+        eval_code_width: int | None = None,
+        eval_slot_capacity: int | None = None,
+        min_multi_target_quota: float = 0.0,
+        enforce_min_multi_target_quota: bool = False,
+        collapse_gate: MultiTargetCollapseGateConfig | None = None,
+        baseline_metrics: Mapping[str, Any] | None = None,
+        baseline_metrics_path: str | os.PathLike | None = None,
+        measure_baseline_before_train: bool = False,
+        decoder_is_random_init: bool = False,
+        baseline_init_kind: str | None = None,
         ):
     _install_signal_handlers()
     # Initialize GradScaler for AMP if enabled
     scaler = GradScaler('cuda') if use_amp else None
     loss_debug_every = int(os.getenv("LOSS_DEBUG_EVERY", "0"))
-    if loss_debug_every > 0 and loss_fn is not None:
+    if loss_debug_every > 0 and loss_fn is not None and hasattr(loss_fn.loss_fn_seq2seq, "debug"):
         loss_fn.loss_fn_seq2seq.debug = True
 
-    world_size = 1
-    if distributed and dist.is_available() and dist.is_initialized():
-        world_size = dist.get_world_size()
-    elif data_loaders.get("data_loader_train") is not None:
-        world_size = getattr(data_loaders["data_loader_train"].sampler, "num_replicas", 1)
+    rank, world_size = _get_rank_and_world()
+    if not (distributed and _is_dist_initialized()) and data_loaders.get("data_loader_train") is not None:
+        dl_sampler = getattr(data_loaders["data_loader_train"], "sampler", None)
+        dl_batch_sampler = getattr(data_loaders["data_loader_train"], "batch_sampler", None)
+        world_size = int(
+            getattr(dl_batch_sampler, "num_replicas", getattr(dl_sampler, "num_replicas", 1))
+        )
     if per_gpu_batch_size is None:
-        per_gpu_batch_size = batch_size if batch_size is not None else data_loaders["data_loader_train"].batch_size
+        dl_train = data_loaders["data_loader_train"]
+        per_gpu_batch_size = (
+            batch_size
+            if batch_size is not None
+            else (
+                dl_train.batch_size
+                if getattr(dl_train, "batch_size", None) is not None
+                else getattr(getattr(dl_train, "batch_sampler", None), "batch_size", 1)
+            )
+        )
     if grad_accum_steps <= 0:
         raise ValueError("grad_accum_steps must be positive")
     global_micro_batch_size = per_gpu_batch_size * world_size
@@ -2807,15 +4555,158 @@ def train(
     }
     
     epoch = 0
+    resumed_mid_epoch = False
+    best_val_state: dict[str, Any] = {
+        "best_metric": None,
+        "best_metric_name": primary_val_metric,
+        "best_step": None,
+    }
+    if resume_checkpoint_state is not None:
+        restored = restore_training_checkpoint_state(
+            resume_checkpoint_state,
+            model=None,  # already loaded via load_states()
+            optimizer=None,
+            scheduler=None,
+            scaler=scaler,
+            train_sampler=train_sampler,
+            late_phase_state=late_phase_state,
+            expected_split_fingerprint=split_fingerprint,
+            rank=rank,
+            restore_rng=True,
+        )
+        epoch = int(restored["epoch"])
+        resumed_mid_epoch = bool(restored["resumed_mid_epoch"])
+        if restored.get("global_micro_step") is not None:
+            current_micro_step = int(restored["global_micro_step"])
+        if restored.get("best_val_metric") is not None:
+            best_val_state["best_metric"] = float(restored["best_val_metric"])
+            best_val_state["best_step"] = restored.get("best_val_step")
+
+    # Pre-training Req 3 feasibility check BEFORE any optimizer step runs!
+    dl_train_obj = data_loaders.get("data_loader_train")
+    joint_sampler = (
+        train_sampler
+        if isinstance(train_sampler, JointStratifiedBatchSampler)
+        else (
+            getattr(dl_train_obj, "batch_sampler", None)
+            if isinstance(getattr(dl_train_obj, "batch_sampler", None), JointStratifiedBatchSampler)
+            else None
+        )
+    )
+    if enforce_min_multi_target_quota:
+        if float(min_multi_target_quota) < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+            raise MultiTargetQuotaError(
+                f"enforce_min_multi_target_quota=True requires min_multi_target_quota >= "
+                f"{MIN_MULTI_TARGET_DRAW_QUOTA:.2f}; got {float(min_multi_target_quota):.4f}.",
+                audit={
+                    "reason": "train_quota_below_minimum",
+                    "requested_quota": float(min_multi_target_quota),
+                    "required_minimum": MIN_MULTI_TARGET_DRAW_QUOTA,
+                },
+            )
+        if joint_sampler is not None:
+            preflight_audit = joint_sampler.validate_pre_training_feasibility(
+                training_schedule=training_schedule,
+            )
+            if save_dir is not None and is_main_process:
+                atomic_write_json(
+                    preflight_audit.to_dict(),
+                    os.path.join(save_dir, "sampler_audit_preflight.json"),
+                )
+        elif bypass_min_double_replacement or (
+            input_profile is not None and get_input_profile(input_profile).name == PST2_V2_PROFILE
+        ):
+            raise MultiTargetQuotaError(
+                "enforce_min_multi_target_quota=True on pst2_v2 requires JointStratifiedBatchSampler "
+                "(got non-quota sampler while legacy post-batch replacement is bypassed).",
+                audit={"reason": "missing_quota_capable_sampler"},
+            )
+
+    # Resolve measured baseline & provenance for multi-occupation checkpoint promotion gating (Req 3).
+    def _run_step0_baseline_eval() -> dict[str, Any]:
+        baseline_eval = evaluate(
+            model=model,
+            data_loader=data_loaders["data_loader_val"],
+            loss_fn=loss_fn,
+            device=device,
+            disallow_pad_inside_block=disallow_pad_inside_block,
+            disallow_zero_at_block_start=disallow_zero_at_block_start,
+            constrain_to_valid_pst2=constrain_to_valid_pst2,
+            valid_pst2_decode_mode=valid_pst2_decode_mode,
+            run_probe=False,
+            log_interval=max(log_interval, 1_000_000),
+            sync_distributed=distributed,
+            free_decoder=free_decoder,
+            eval_free_decoding=eval_free_decoding,
+            eval_teacher_forced_diagnostics=eval_teacher_forced_diagnostics,
+            lookup=lookup,
+            no_signal_policy=no_signal_policy,
+            known_languages=known_eval_languages,
+            code_width=eval_code_width,
+            slot_capacity=eval_slot_capacity,
+            is_full_validation=True,
+            panel=None,
+            return_full_dict=True,
+        )
+        return {
+            "step": 0,
+            "seq_acc": float(baseline_eval["seq_acc"]),
+            **(baseline_eval.get("extra_metrics") or {}),
+        }
+
+    resolved_collapse_gate, resolved_baseline_provenance = resolve_baseline_collapse_gate(
+        collapse_gate,
+        baseline_metrics=baseline_metrics,
+        baseline_metrics_path=baseline_metrics_path,
+        save_dir=save_dir,
+        current_step=current_step,
+        measure_baseline_before_train=measure_baseline_before_train,
+        decoder_is_random_init=decoder_is_random_init,
+        init_kind=baseline_init_kind,
+        resume_checkpoint_state=resume_checkpoint_state,
+        measure_baseline_fn=(
+            _run_step0_baseline_eval if data_loaders.get("data_loader_val") is not None else None
+        ),
+        is_main_process=is_main_process,
+        input_profile=input_profile,
+    )
+    if distributed and _is_dist_initialized():
+        ddp_sync_point("post_baseline_resolve", current_step, device)
+    if is_main_process and resolved_baseline_provenance.get("skipped_random_step0_baseline"):
+        print(
+            "[CollapseGate] Skipping step-0 non-regression baseline measurement because decoder "
+            "weights are randomly initialized (scratch or encoder-only warm start); "
+            "enforcing static minimum multi-occupation collapse gate floors instead."
+        )
+    elif is_main_process and resolved_baseline_provenance.get("mode") == "reloaded_persisted":
+        print(
+            f"[CollapseGate] Reloaded persisted baseline metrics on resume (step={current_step}) "
+            f"from {resolved_baseline_provenance.get('persisted_path')}."
+        )
+    elif is_main_process and resolved_baseline_provenance.get("missing_persisted_baseline"):
+        print(
+            f"[CollapseGate] WARNING: Resuming at step={current_step} with required measured baseline "
+            f"but {resolved_baseline_provenance.get('persisted_path')} was not found; "
+            "checkpoint promotion will stay blocked until baseline metrics are provided."
+        )
+
+    train_dataset = data_loaders['data_loader_train'].dataset
     while current_step < total_steps:
         if is_main_process:
             print('\n' + '='*80)
             print(f'Starting Epoch {epoch} (Step {current_step}/{total_steps} - {100*current_step/total_steps:.1f}% complete)')
             print('='*80)
-        
-        # Set epoch for distributed sampler
-        if distributed and train_sampler is not None:
-            train_sampler.set_epoch(epoch)
+
+        # Always advance epoch on sampler even in single-process runs (D2),
+        # while preserving mid-epoch cursor on the very first resumed epoch (E).
+        if train_sampler is not None:
+            if not resumed_mid_epoch and hasattr(train_sampler, "set_epoch"):
+                train_sampler.set_epoch(epoch)
+            if hasattr(train_sampler, "set_step"):
+                train_sampler.set_step(current_step)
+        if hasattr(train_dataset, "set_epoch"):
+            train_dataset.set_epoch(epoch)
+        resumed_mid_epoch = False
 
         current_step, current_micro_step = train_one_epoch(
             model,
@@ -2854,6 +4745,29 @@ def train(
             loss_debug_every=loss_debug_every,
             balanced_language_sampling=balanced_language_sampling,
             balanced_language_debug_batches=balanced_language_debug_batches,
+            train_sampler=train_sampler,
+            input_profile=input_profile,
+            bypass_min_double_replacement=bypass_min_double_replacement,
+            split_fingerprint=split_fingerprint,
+            artifact_manifest=artifact_manifest,
+            free_decoder=free_decoder,
+            eval_free_decoding=eval_free_decoding,
+            eval_teacher_forced_diagnostics=eval_teacher_forced_diagnostics,
+            frozen_val_panel=frozen_val_panel,
+            full_val_interval=full_val_interval,
+            best_val_state=best_val_state,
+            primary_val_metric=primary_val_metric,
+            lookup=lookup,
+            no_signal_policy=no_signal_policy,
+            log_encoder_grad_contributions=log_encoder_grad_contributions,
+            grad_contrib_log_interval=grad_contrib_log_interval,
+            known_eval_languages=known_eval_languages,
+            eval_code_width=eval_code_width,
+            eval_slot_capacity=eval_slot_capacity,
+            min_multi_target_quota=min_multi_target_quota,
+            enforce_min_multi_target_quota=enforce_min_multi_target_quota,
+            collapse_gate=resolved_collapse_gate,
+            baseline_provenance=resolved_baseline_provenance,
         )
 
         if _stop_requested():
@@ -2862,21 +4776,41 @@ def train(
             break
         
         # Save at the end of each epoch if the flag is set
-        if save_each_epoch and is_main_process:
-            _save_model_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                current_step=current_step,
-                save_dir=save_dir,
-                dataset_map_code_label=data_loaders['data_loader_train'].dataset.map_code_label,
-                global_micro_step=current_micro_step,
-            )
-            print(f'Model saved at end of epoch {epoch} (step {current_step})')
+        if save_each_epoch:
+            gathered_rng = _gather_per_rank_rng_states()
+            if distributed and _is_dist_initialized():
+                ddp_sync_point("pre_epoch_ckpt", current_step, device)
+            if save_each_epoch and is_main_process:
+                _save_model_checkpoint(
+                    model=model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    current_step=current_step,
+                    save_dir=save_dir,
+                    dataset_map_code_label=getattr(train_dataset, "map_code_label", None),
+                    global_micro_step=current_micro_step,
+                    epoch=epoch + 1,
+                    scaler=scaler,
+                    train_sampler=train_sampler,
+                    sampler_cursor=0,
+                    rng_states=gathered_rng,
+                    split_fingerprint=split_fingerprint,
+                    late_phase_state=late_phase_state,
+                    artifact_manifest=artifact_manifest,
+                    best_val_metric=best_val_state.get("best_metric"),
+                    best_val_step=best_val_state.get("best_step"),
+                    baseline_provenance=resolved_baseline_provenance,
+                )
+                print(f'Model saved at end of epoch {epoch} (step {current_step})')
+            if distributed and _is_dist_initialized():
+                ddp_sync_point("post_epoch_ckpt", current_step, device)
         
         epoch += 1
     
     # Save model at the end of training to ensure latest version is always saved
+    gathered_rng = _gather_per_rank_rng_states()
+    if distributed and _is_dist_initialized():
+        ddp_sync_point("pre_final_ckpt", current_step, device)
     if is_main_process:
         _save_model_checkpoint(
             model=model,
@@ -2884,12 +4818,34 @@ def train(
             scheduler=scheduler,
             current_step=current_step,
             save_dir=save_dir,
-            dataset_map_code_label=data_loaders['data_loader_train'].dataset.map_code_label,
+            dataset_map_code_label=getattr(train_dataset, "map_code_label", None),
             global_micro_step=current_micro_step,
+            epoch=epoch,
+            scaler=scaler,
+            train_sampler=train_sampler,
+            sampler_cursor=int(getattr(train_sampler, "_cursor", 0)) if train_sampler is not None else 0,
+            rng_states=gathered_rng,
+            split_fingerprint=split_fingerprint,
+            late_phase_state=late_phase_state,
+            artifact_manifest=artifact_manifest,
+            best_val_metric=best_val_state.get("best_metric"),
+            best_val_step=best_val_state.get("best_step"),
+            baseline_provenance=resolved_baseline_provenance,
         )
+        if save_dir is not None and artifact_manifest is not None and not os.path.isfile(os.path.join(save_dir, "inference_weights.bin")):
+            save_inference_artifact(
+                model,
+                os.path.join(save_dir, "inference_weights.bin"),
+                manifest=artifact_manifest,
+                save_manifest_sidecar=True,
+            )
+            if hasattr(artifact_manifest, "save"):
+                artifact_manifest.save(os.path.join(save_dir, "artifact_manifest.json"))
         print('\n' + '='*80)
         if _stop_requested():
             print(f'TRAINING INTERRUPTED - Resume checkpoint saved at step {current_step}')
         else:
             print(f'TRAINING COMPLETE - Final model saved at step {current_step}')
         print('='*80)
+    if distributed and _is_dist_initialized():
+        ddp_sync_point("post_final_ckpt", current_step, device)

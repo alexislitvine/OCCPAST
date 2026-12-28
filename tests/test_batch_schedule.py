@@ -58,9 +58,10 @@ class TestNormalizeBatchSchedule(unittest.TestCase):
         self.assertEqual(result['next_index'], 1)
 
     def test_prepend_with_no_batch_steps_provided(self):
-        """Test that prepending works when batch_steps is None."""
+        """Test that prepending with batch_steps=None works for 1 target size and rejects ambiguous multi-step."""
+        # Single late size + prepended current size => 2 total sizes, 1 start_step => valid!
         result = _normalize_batch_schedule(
-            batch_sizes=[1024, 2048],
+            batch_sizes=[1024],
             batch_steps=None,
             start_step=500,
             lr_mults=None,
@@ -68,14 +69,20 @@ class TestNormalizeBatchSchedule(unittest.TestCase):
             world_size=4,
             is_main_process=False,
         )
-        
-        # After prepending, batch_sizes should be [2048, 1024, 2048]
-        self.assertEqual(result['batch_sizes'], [2048, 1024, 2048])
-        # Since batch_steps was None and we have more than 2 sizes after prepending,
-        # this should raise an error in the original implementation
-        # But with the fix, if batch_steps is None, it should still work for 2-element case
-        # Actually, looking at the code, when batch_steps is None and len(batch_sizes) != 2, it raises error
-        # So this test might fail - let me check the logic
+        self.assertEqual(result['batch_sizes'], [2048, 1024])
+        self.assertEqual(result['batch_steps'], [500])
+
+        # Two late sizes + prepended current size => 3 total sizes needs explicit batch_steps.
+        with self.assertRaises(ValueError):
+            _normalize_batch_schedule(
+                batch_sizes=[1024, 2048],
+                batch_steps=None,
+                start_step=500,
+                lr_mults=None,
+                current_global_batch=2048,
+                world_size=4,
+                is_main_process=False,
+            )
 
     def test_error_when_prepend_without_start_step(self):
         """Test that an error is raised when prepending is needed but start_step is not provided."""

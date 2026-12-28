@@ -60,6 +60,15 @@ def parse_args() -> argparse.Namespace:
     if args.model_name is None:
         args.model_name = f'CANINE_{args.model_domain}_sample_size_{args.sample_size}_lr_{args.learning_rate}_batch_size_{args.batch_size}'
 
+    if "pst" in str(args.model_domain).lower():
+        from histocc.provenance import ProvenanceError
+
+        raise ProvenanceError(
+            f"Legacy train.py (reading OCCPAST '../Data/Training_data' and HISCO keys) "
+            f"is prohibited for PST2 domain {args.model_domain!r}. "
+            "Use finetune.py --input-profile pst2_v2 with data from /home/alexis/pst2-training-pipeline."
+        )
+
     args.insert_words = not args.skip_insert_words
 
     return args
@@ -93,7 +102,7 @@ def main():
     model = CANINEOccupationClassifier(
         model_domain=args.model_domain,
         n_classes=data['N_CLASSES'],
-        dropout_rate=args.dropout_rate,
+        dropout_rate=args.dropout,
         )
     model.to(device)
 

@@ -48,21 +48,20 @@ class TestWarmupPercentage(unittest.TestCase):
             self.assertNotIn("--warmup-steps", content,
                            "train_mixer.py should not have --warmup-steps argument")
     
-    def test_train_v2_py_warmup_pct(self):
-        """Test that train_v2.py uses warmup-pct instead of warmup-steps."""
-        train_v2_path = os.path.join(os.path.dirname(__file__), '..', 'train_v2.py')
-        self.assertTrue(os.path.exists(train_v2_path), "train_v2.py should exist")
-        
-        with open(train_v2_path, 'r') as f:
-            content = f.read()
-            self.assertIn("--warmup-pct", content, 
-                         "train_v2.py should have --warmup-pct argument")
-            self.assertIn("default=0.05", content,
-                         "train_v2.py should have default warmup-pct of 0.05")
-            self.assertIn("int(total_steps * args.warmup_pct)", content,
-                         "train_v2.py should calculate warmup steps from percentage")
-            self.assertNotIn("--warmup-steps", content,
-                           "train_v2.py should not have --warmup-steps argument")
+    def test_finetune_cli_warmup_pct_behavior(self):
+        """Test real finetune.py CLI --warmup-pct parsing and rejection of removed --warmup-steps."""
+        from contextlib import redirect_stderr
+        from io import StringIO
+        import finetune
+
+        default_args = finetune.parse_args([])
+        self.assertAlmostEqual(default_args.warmup_pct, 0.05)
+
+        custom_args = finetune.parse_args(["--warmup-pct", "0.1"])
+        self.assertAlmostEqual(custom_args.warmup_pct, 0.1)
+
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            finetune.parse_args(["--warmup-steps", "500"])
     
     def test_finetune_py_warmup_pct(self):
         """Test that finetune.py uses warmup-pct instead of warmup-steps."""
@@ -80,19 +79,17 @@ class TestWarmupPercentage(unittest.TestCase):
             self.assertNotIn("--warmup-steps", content,
                            "finetune.py should not have --warmup-steps argument")
     
-    def test_finetune_with_wrapper_warmup_pct(self):
-        """Test that finetune_with_wrapper.py uses warmup-pct."""
-        wrapper_path = os.path.join(os.path.dirname(__file__), '..', 'finetune_with_wrapper.py')
-        self.assertTrue(os.path.exists(wrapper_path), "finetune_with_wrapper.py should exist")
-        
-        with open(wrapper_path, 'r') as f:
+    def test_train_py_dropout_arg_bug_fixed(self):
+        """Test that retained train.py passes args.dropout (not undefined args.dropout_rate)."""
+        import py_compile
+
+        train_path = os.path.join(os.path.dirname(__file__), '..', 'train.py')
+        py_compile.compile(train_path, doraise=True)
+        with open(train_path, 'r', encoding='utf-8') as f:
             content = f.read()
-            self.assertIn("--warmup-pct", content, 
-                         "finetune_with_wrapper.py should have --warmup-pct argument")
-            self.assertIn("warmup_pct=args.warmup_pct", content,
-                         "finetune_with_wrapper.py should pass warmup_pct to wrapper")
-            self.assertNotIn("--warmup-steps", content,
-                           "finetune_with_wrapper.py should not have --warmup-steps argument")
+        self.assertIn("--dropout", content)
+        self.assertIn("dropout_rate=args.dropout", content)
+        self.assertNotIn("args.dropout_rate", content)
     
     def test_prediction_assets_warmup_pct(self):
         """Test that prediction_assets.py finetune method uses warmup_pct."""
@@ -142,16 +139,10 @@ class TestTF32Support(unittest.TestCase):
             self.assertIn("torch.backends.cudnn.allow_tf32 = True", content,
                          "train_mixer.py should enable TF32 for cudnn")
     
-    def test_train_v2_py_tf32(self):
-        """Test that train_v2.py enables TF32."""
-        train_v2_path = os.path.join(os.path.dirname(__file__), '..', 'train_v2.py')
-        
-        with open(train_v2_path, 'r') as f:
-            content = f.read()
-            self.assertIn("torch.backends.cuda.matmul.allow_tf32 = True", content,
-                         "train_v2.py should enable TF32 for matmul")
-            self.assertIn("torch.backends.cudnn.allow_tf32 = True", content,
-                         "train_v2.py should enable TF32 for cudnn")
+    def test_put_occ_in_sentence_removed(self):
+        """Test that side-effecting unused module histocc/put_occ_in_sentence.py was removed."""
+        removed_path = os.path.join(os.path.dirname(__file__), '..', 'histocc', 'put_occ_in_sentence.py')
+        self.assertFalse(os.path.exists(removed_path), "histocc/put_occ_in_sentence.py should be removed")
     
     def test_finetune_py_tf32(self):
         """Test that finetune.py enables TF32."""

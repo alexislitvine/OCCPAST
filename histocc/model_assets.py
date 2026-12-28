@@ -8,21 +8,50 @@ Authors: Christian Vedel, [christian-vs@sam.sdu.dk],
 Purpose: Defines model classes
 """
 
+from __future__ import annotations
 
-import torch
+from typing import Any
 
-from torch import nn, Tensor
+try:
+    import torch
+    from torch import nn, Tensor
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover - pure-Python environments without torch
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    Tensor = Any  # type: ignore[misc,assignment]
+    _HAS_TORCH = False
 
-from huggingface_hub import PyTorchModelHubMixin
+try:
+    from huggingface_hub import PyTorchModelHubMixin
+except ImportError:  # pragma: no cover - optional dependency
+    class PyTorchModelHubMixin:  # type: ignore[no-redef]
+        pass
 
-from transformers import (
-    XLMRobertaTokenizer,
-    CanineTokenizer,
-    CanineModel,
-    AutoTokenizer,
+try:
+    from transformers import (
+        XLMRobertaTokenizer,
+        CanineTokenizer,
+        CanineModel,
+        AutoTokenizer,
+    )
+except ImportError:  # pragma: no cover - optional dependency
+    XLMRobertaTokenizer = None  # type: ignore[assignment]
+    CanineTokenizer = None  # type: ignore[assignment]
+    CanineModel = None  # type: ignore[assignment]
+    AutoTokenizer = None  # type: ignore[assignment]
+
+from .layers.decoder import (
+    TransformerDecoder,
+    compute_canine_downsampled_padding_mask,
 )
 
-from .layers import TransformerDecoder
+_ModuleBase = nn.Module if _HAS_TORCH else object
+
+
+def _require_torch(feature: str) -> None:
+    if not _HAS_TORCH:
+        raise ImportError(f"PyTorch is required for {feature}, but 'torch' is not installed.")
 
 
 # Model path from domain
@@ -51,8 +80,12 @@ def load_tokenizer(model_domain, model_size = ""):
     mdl = modelPath(model_domain, model_size)
 
     if mdl in ("xlm-roberta-base", "xlm-roberta-large"):
+        if XLMRobertaTokenizer is None:
+            raise ImportError("transformers is required for load_tokenizer.")
         tokenizer = XLMRobertaTokenizer.from_pretrained(mdl)
     elif mdl == "google/canine-s":  # Replace "CANINE_MODEL_NAME" with the actual CANINE model name
+        if CanineTokenizer is None:
+            raise ImportError("transformers is required for load_tokenizer.")
         tokenizer = CanineTokenizer.from_pretrained(mdl)
     else:
         # Consider implementing this
@@ -76,12 +109,13 @@ def update_tokenizer(tokenizer, df):
 
     return tokenizer
 
-#
+
 def getModel(model_domain, model_size = ""):
-    # breakpoint()
     mdl = modelPath(model_domain, model_size)
 
     if model_domain == "Multilingual_CANINE":
+        if CanineModel is None:
+            raise ImportError("transformers is required for getModel('Multilingual_CANINE').")
         model = CanineModel.from_pretrained(mdl)
     else:
         # model = BertModel.from_pretrained(MDL)
@@ -90,10 +124,30 @@ def getModel(model_domain, model_size = ""):
     return model
 
 
+def _resolve_encoder_hidden_size(encoder: Any) -> int:
+    base = getattr(encoder, "base_model", encoder)
+    config = getattr(base, "config", None)
+    if config is None:
+        config = getattr(encoder, "config", None)
+    if config is None or not hasattr(config, "hidden_size"):
+        raise AttributeError("Encoder is missing config.hidden_size.")
+    return int(config.hidden_size)
+
+
+def _resolve_encoder_downsampling_rate(encoder: Any) -> int | None:
+    base = getattr(encoder, "base_model", encoder)
+    config = getattr(base, "config", None)
+    if config is None:
+        config = getattr(encoder, "config", None)
+    rate = getattr(config, "downsampling_rate", None)
+    return int(rate) if rate is not None else None
+
+
 # Build the Classifier
-class CANINEOccupationClassifier(nn.Module):
+class CANINEOccupationClassifier(_ModuleBase):
     # Constructor class
     def __init__(self, n_classes, model_domain, dropout_rate):
+        _require_torch("CANINEOccupationClassifier")
         super().__init__()
         self.basemodel = getModel(model_domain)
         self.drop = nn.Dropout(p=dropout_rate)
@@ -126,26 +180,33 @@ class CANINEOccupationClassifier_hub(CANINEOccupationClassifier, PyTorchModelHub
         )
 
 
-class Seq2SeqOccCANINE(nn.Module):
+class Seq2SeqOccCANINE(_ModuleBase):
     def __init__(
             self,
             model_domain,
             num_classes: list[int],
             dropout_rate: float | None = None,
             decoder_dim_feedforward: int | None = None,
+            use_encoder_padding_mask: bool = False,
+            encoder: Any | None = None,
     ):
+        _require_torch("Seq2SeqOccCANINE")
         super().__init__()
 
         self.seq_len: int = len(num_classes)
         self.vocab_size: int = max(num_classes) + 1
         self.dropout_rate: float = dropout_rate if dropout_rate else 0.0
+        self.use_encoder_padding_mask: bool = bool(use_encoder_padding_mask)
 
-        self.encoder = getModel(model_domain)
-        self.decoder_dim_feedforward = decoder_dim_feedforward if decoder_dim_feedforward else self.encoder.base_model.config.hidden_size
+        self.encoder = encoder if encoder is not None else getModel(model_domain)
+        hidden_size = _resolve_encoder_hidden_size(self.encoder)
+        self.decoder_dim_feedforward = (
+            decoder_dim_feedforward if decoder_dim_feedforward else hidden_size
+        )
 
         self.decoder = TransformerDecoder(
             num_decoder_layers=3,
-            emb_size=self.encoder.base_model.config.hidden_size,
+            emb_size=hidden_size,
             nhead=8,
             vocab_size=self.vocab_size,
             dim_feedforward=self.decoder_dim_feedforward,
@@ -154,6 +215,21 @@ class Seq2SeqOccCANINE(nn.Module):
 
     def resize_token_embeddings(self, n):
         pass # Do nothing CANINE should never be resized
+
+    def build_memory_key_padding_mask(
+            self,
+            attention_mask: Tensor | None,
+            memory: Tensor,
+    ) -> Tensor | None:
+        """Build cross-attention ``memory_key_padding_mask`` ONLY when ``use_encoder_padding_mask=True``."""
+        if not self.use_encoder_padding_mask or attention_mask is None:
+            return None
+        rate = _resolve_encoder_downsampling_rate(self.encoder)
+        return compute_canine_downsampled_padding_mask(
+            attention_mask,
+            memory_len=int(memory.size(1)),
+            downsampling_rate=rate,
+        )
 
     def encode(
             self,
@@ -172,9 +248,16 @@ class Seq2SeqOccCANINE(nn.Module):
             memory: Tensor,
             target: Tensor,
             target_mask: Tensor,
-            target_padding_mask: Tensor,
+            target_padding_mask: Tensor | None,
+            memory_key_padding_mask: Tensor | None = None,
     ) -> Tensor:
-        out = self.decoder(memory, target, target_mask, target_padding_mask)
+        out = self.decoder(
+            memory,
+            target,
+            target_mask,
+            target_padding_mask,
+            memory_key_padding_mask=memory_key_padding_mask,
+        )
 
         return out
 
@@ -184,13 +267,23 @@ class Seq2SeqOccCANINE(nn.Module):
             attention_mask: Tensor,
             target: Tensor,
             target_mask: Tensor,
-            target_padding_mask: Tensor,
+            target_padding_mask: Tensor | None,
+            memory_key_padding_mask: Tensor | None = None,
     ) -> Tensor:
         memory = self.encode(input_ids, attention_mask)
-        out = self.decode(memory, target, target_mask, target_padding_mask)
+        if memory_key_padding_mask is None and self.use_encoder_padding_mask:
+            memory_key_padding_mask = self.build_memory_key_padding_mask(attention_mask, memory)
+        out = self.decode(
+            memory,
+            target,
+            target_mask,
+            target_padding_mask,
+            memory_key_padding_mask=memory_key_padding_mask,
+        )
 
         return out
-    
+
+
 class Seq2SeqOccCANINE_hub(Seq2SeqOccCANINE, PyTorchModelHubMixin):
     ''' Build the Classifier for HF hub
     '''
@@ -200,10 +293,21 @@ class Seq2SeqOccCANINE_hub(Seq2SeqOccCANINE, PyTorchModelHubMixin):
             num_classes=config["num_classes"],
             dropout_rate=config.get("dropout_rate", None),
             decoder_dim_feedforward=config.get("decoder_dim_feedforward", None),
+            use_encoder_padding_mask=config.get("use_encoder_padding_mask", False),
         )
 
 
 class Seq2SeqMixerOccCANINE(Seq2SeqOccCANINE):
+    """Seq2Seq + flat multi-label OccCANINE mixer with strictly opt-in PST2 v2 heads.
+
+    Legacy compatibility guarantee:
+    - ``use_encoder_padding_mask=False`` (default): cross-attention mask disabled.
+    - ``enable_abstention_head=False`` (default): no ``abstention_head`` parameters registered.
+    - ``enable_count_head=False`` (default): no ``count_head`` parameters registered.
+    - ``forward(..., return_aux=False)`` (default): returns ``(out_seq2seq, out_linear)``.
+    Archived checkpoints therefore load with zero architecture or state_dict key mismatches.
+    """
+
     def __init__(
             self,
             model_domain,
@@ -211,19 +315,78 @@ class Seq2SeqMixerOccCANINE(Seq2SeqOccCANINE):
             num_classes_flat: int,
             dropout_rate: float | None = None,
             decoder_dim_feedforward: int | None = None,
+            use_encoder_padding_mask: bool = False,
+            enable_abstention_head: bool = False,
+            enable_count_head: bool = False,
+            count_num_classes: int | None = None,
+            slot_capacity: int | None = None,
+            encoder: Any | None = None,
     ):
+        from .input_profiles import HARD_MAX_PREDICTED_CODES
+
+        if slot_capacity is not None:
+            if (
+                isinstance(slot_capacity, bool)
+                or not isinstance(slot_capacity, int)
+                or slot_capacity < 1
+                or slot_capacity > HARD_MAX_PREDICTED_CODES
+            ):
+                raise ValueError(
+                    f"slot_capacity must be within [1, {HARD_MAX_PREDICTED_CODES}], got {slot_capacity!r}."
+                )
         super().__init__(
             model_domain=model_domain,
             num_classes=num_classes,
             dropout_rate=dropout_rate,
             decoder_dim_feedforward=decoder_dim_feedforward,
+            use_encoder_padding_mask=use_encoder_padding_mask,
+            encoder=encoder,
         )
 
+        hidden_size = _resolve_encoder_hidden_size(self.encoder)
+
         self.linear_decoder = nn.Linear(
-            self.encoder.base_model.config.hidden_size,
+            hidden_size,
             num_classes_flat,
         )
         self.linear_decoder_drop = nn.Dropout(p=self.dropout_rate)
+
+        self.slot_capacity: int | None = None if slot_capacity is None else int(slot_capacity)
+        self.enable_abstention_head: bool = bool(enable_abstention_head)
+        self.enable_count_head: bool = bool(enable_count_head)
+        max_count_classes = HARD_MAX_PREDICTED_CODES + 1
+        self.count_num_classes: int | None = (
+            int(count_num_classes)
+            if count_num_classes is not None
+            else (
+                (self.slot_capacity + 1)
+                if (self.enable_count_head and self.slot_capacity is not None)
+                else (max_count_classes if self.enable_count_head else None)
+            )
+        )
+
+        # Strictly opt-in auxiliary heads on pooled CANINE features (None when disabled
+        # so default state_dict matches archived checkpoints identically).
+        if self.enable_abstention_head:
+            self.abstention_head: nn.Module | None = nn.Linear(hidden_size, 1)
+        else:
+            self.abstention_head = None
+
+        if self.enable_count_head:
+            if (
+                self.count_num_classes is None
+                or isinstance(count_num_classes, bool)
+                or self.count_num_classes < 2
+                or self.count_num_classes > max_count_classes
+            ):
+                raise ValueError(
+                    f"count_num_classes must be within [2, {max_count_classes}] (counts 0..{HARD_MAX_PREDICTED_CODES}) "
+                    f"when enable_count_head=True, got {self.count_num_classes}."
+                )
+            # Predicts distinct-code count from pooled input features ONLY (never fed true count).
+            self.count_head: nn.Module | None = nn.Linear(hidden_size, self.count_num_classes)
+        else:
+            self.count_head = None
 
     def encode(
             self,
@@ -236,6 +399,28 @@ class Seq2SeqMixerOccCANINE(Seq2SeqOccCANINE):
         )
 
         return encoding.last_hidden_state, encoding.pooler_output
+
+    def predict_auxiliary_from_pooled(
+            self,
+            pooled_memory: Tensor,
+    ) -> dict[str, Tensor | None]:
+        """Compute optional abstention and distinct-count logits from pooled CANINE features."""
+        pooled_drop = self.linear_decoder_drop(pooled_memory)
+        abstention_logits = (
+            self.abstention_head(pooled_drop).squeeze(-1)
+            if self.abstention_head is not None
+            else None
+        )
+        count_logits = (
+            self.count_head(pooled_drop)
+            if self.count_head is not None
+            else None
+        )
+        return {
+            "abstention_logits": abstention_logits,
+            "count_logits": count_logits,
+            "pooled_memory": pooled_memory,
+        }
 
     def forward_linear(
             self,
@@ -254,22 +439,66 @@ class Seq2SeqMixerOccCANINE(Seq2SeqOccCANINE):
 
         return out_linear
 
+    def forward_abstention(
+            self,
+            input_ids: Tensor,
+            attention_mask: Tensor,
+    ) -> Tensor:
+        """Return N4 binary abstention logits ``[B]`` from pooled CANINE features."""
+        if self.abstention_head is None:
+            raise ValueError(
+                "Abstention head is disabled. Initialize Seq2SeqMixerOccCANINE with "
+                "enable_abstention_head=True."
+            )
+        _, pooled_memory = self.encode(input_ids, attention_mask)
+        return self.abstention_head(self.linear_decoder_drop(pooled_memory)).squeeze(-1)
+
+    def forward_count(
+            self,
+            input_ids: Tensor,
+            attention_mask: Tensor,
+    ) -> Tensor:
+        """Return E2 distinct-code count logits ``[B, count_num_classes]`` from pooled features."""
+        if self.count_head is None:
+            raise ValueError(
+                "Count head is disabled. Initialize Seq2SeqMixerOccCANINE with "
+                "enable_count_head=True."
+            )
+        _, pooled_memory = self.encode(input_ids, attention_mask)
+        return self.count_head(self.linear_decoder_drop(pooled_memory))
+
     def forward(
             self,
             input_ids: Tensor,
             attention_mask: Tensor,
             target: Tensor,
             target_mask: Tensor,
-            target_padding_mask: Tensor,
-    ) -> tuple[Tensor, Tensor]:
+            target_padding_mask: Tensor | None,
+            memory_key_padding_mask: Tensor | None = None,
+            return_aux: bool = False,
+    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, dict[str, Tensor | None]]:
         memory, pooled_memory = self.encode(input_ids, attention_mask)
 
-        out_seq2seq = self.decode(memory, target, target_mask, target_padding_mask)
+        if memory_key_padding_mask is None and self.use_encoder_padding_mask:
+            memory_key_padding_mask = self.build_memory_key_padding_mask(attention_mask, memory)
+
+        out_seq2seq = self.decode(
+            memory,
+            target,
+            target_mask,
+            target_padding_mask,
+            memory_key_padding_mask=memory_key_padding_mask,
+        )
 
         out_linear = self.linear_decoder(pooled_memory)
         out_linear = self.linear_decoder_drop(out_linear)
 
+        if return_aux:
+            aux = self.predict_auxiliary_from_pooled(pooled_memory)
+            return out_seq2seq, out_linear, aux
+
         return out_seq2seq, out_linear
+
 
 class Seq2SeqMixerOccCANINE_hub(Seq2SeqMixerOccCANINE, PyTorchModelHubMixin):
     ''' Build the Classifier for HF hub
@@ -281,11 +510,17 @@ class Seq2SeqMixerOccCANINE_hub(Seq2SeqMixerOccCANINE, PyTorchModelHubMixin):
             num_classes_flat=config["num_classes_flat"],
             dropout_rate=config.get("dropout_rate", None),
             decoder_dim_feedforward=config.get("decoder_dim_feedforward", None),
+            use_encoder_padding_mask=config.get("use_encoder_padding_mask", False),
+            enable_abstention_head=config.get("enable_abstention_head", False),
+            enable_count_head=config.get("enable_count_head", False),
+            count_num_classes=config.get("count_num_classes", None),
+            slot_capacity=config.get("slot_capacity", None),
         )
 
 
 # Load model from checkpoint
 def load_model_from_checkpoint(checkpoint_path, model, model_domain):
+    _require_torch("load_model_from_checkpoint")
     # Handle string
     if checkpoint_path.endswith(".bin"):
         checkpoint_path = checkpoint_path[:-4]  # Remove the ".bin" extension
@@ -302,8 +537,8 @@ def load_model_from_checkpoint(checkpoint_path, model, model_domain):
     # Adapt model size to the tokenizer size:
     model.resize_token_embeddings(len(tokenizer))
 
-    # Load model state
-    loaded_state = torch.load(checkpoint_path+".bin")
+    # Load model state on CPU first
+    loaded_state = torch.load(checkpoint_path + ".bin", map_location="cpu", weights_only=False)
     model.load_state_dict(loaded_state)
 
     return model, tokenizer

@@ -26,9 +26,11 @@ class TestDataShufflingInFinetune(unittest.TestCase):
             # Check that training data is shuffled
             self.assertIn("data_train.sample(frac=1", content,
                          "finetune.py should shuffle training data using sample(frac=1)")
-            # Check that a random state is used for reproducibility
-            self.assertIn("random_state=42", content,
-                         "finetune.py should use random_state for reproducibility")
+            # Check that a fixed/parameterized random state is used for reproducibility
+            self.assertTrue(
+                ("random_state=42" in content) or ("random_state=split_seed" in content),
+                "finetune.py should use a fixed or parameterized random_state for reproducibility",
+            )
             # Check that the index is reset after shuffling
             self.assertIn("reset_index(drop=True)", content,
                          "finetune.py should reset index after shuffling")
@@ -43,9 +45,11 @@ class TestDataShufflingInFinetune(unittest.TestCase):
             # Check that training data is shuffled
             self.assertIn("data_train.sample(frac=1", content,
                          "histocc/utils/io.py should shuffle training data using sample(frac=1)")
-            # Check that a random state is used for reproducibility
-            self.assertIn("random_state=42", content,
-                         "histocc/utils/io.py should use random_state for reproducibility")
+            # Check that a fixed/parameterized random state is used for reproducibility
+            self.assertTrue(
+                ("random_state=42" in content) or ("random_state=split_seed" in content),
+                "histocc/utils/io.py should use a fixed or parameterized random_state for reproducibility",
+            )
             # Check that the index is reset after shuffling
             self.assertIn("reset_index(drop=True)", content,
                          "histocc/utils/io.py should reset index after shuffling")

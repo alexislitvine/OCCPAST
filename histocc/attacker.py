@@ -7,16 +7,73 @@ Created on Wed Aug 16 13:33:15 2023
 """
 
 
+from __future__ import annotations
+
 import random
 import string
+from typing import TYPE_CHECKING, Any
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+class StackedAugmentationError(ValueError):
+    """Raised when an active legacy Attacker is combined with ControlledAugmenter."""
+
+
+def is_legacy_attacker(obj: object) -> bool:
+    """Return True if *obj* is a legacy Attacker instance or class."""
+    return bool(getattr(obj, "is_legacy_attacker", False))
+
+
+def is_legacy_attacker_active(obj: object | None) -> bool:
+    """Return True if *obj* is a legacy attacker configured to modify text."""
+    if obj is None or not is_legacy_attacker(obj):
+        return False
+    enabled = bool(getattr(obj, "enabled", True))
+    alt_prob = float(getattr(obj, "alt_prob", 0.0) or 0.0)
+    n_trans = int(getattr(obj, "n_trans", 0) or 0)
+    return enabled and alt_prob > 0.0 and n_trans > 0
+
+
+def is_controlled_augmenter_active(obj: object | None) -> bool:
+    """Return True if *obj* is an active (enabled, training-split) controlled augmenter."""
+    if obj is None or is_legacy_attacker(obj):
+        return False
+    if not bool(getattr(obj, "enabled", True)):
+        return False
+    if hasattr(obj, "is_training_split") and not bool(getattr(obj, "is_training_split")):
+        return False
+    return True
+
+
+def assert_no_stacked_augmentation(
+    legacy_attacker: object | None,
+    controlled_augmenter: object | None,
+) -> None:
+    """Prevent stacking legacy Attacker edits on top of an active ControlledAugmenter (D1)."""
+    if not is_controlled_augmenter_active(controlled_augmenter):
+        return
+    if is_legacy_attacker_active(legacy_attacker):
+        raise StackedAugmentationError(
+            "Cannot stack an active legacy AttackerClass (is_legacy_attacker=True) "
+            "with ControlledAugmenter. Disable the legacy attacker (enabled=False or "
+            "alt_prob=0) on controlled PST2 training paths."
+        )
 
 
 class AttackerClass:
     """
     A class used to perform various text attack transformations on a DataFrame.
+
+    Preserved for legacy compatibility profiles only. Carries explicit
+    ``is_legacy_attacker = True`` guard metadata so ``dataloader.py`` and
+    ``finetune.py`` cannot accidentally stack legacy edits with
+    ``histocc.augmentation.ControlledAugmenter``.
     """
+
+    is_legacy_attacker: bool = True
+    attacker_name: str = "legacy_attacker"
 
     qwerty = {
         'a': 'qwsz', 'b': 'vghn', 'c': 'xdfv', 'd': 'serfcx', 'e': 'wsdr',
@@ -33,6 +90,8 @@ class AttackerClass:
             n_trans: int = 3,
             df: pd.DataFrame | None = None,
             word_freq_table: pd.DataFrame | None = None,
+            *,
+            enabled: bool = True,
     ):
         """
         Initializes the AttackerClass with a DataFrame.
@@ -41,10 +100,13 @@ class AttackerClass:
         df (pd.DataFrame): A DataFrame containing text data in a column named 'occ1'.
         word_freq_table (pd.DataFrame): A DataFrame with two columns, "word" and "freq",
         from which to draw random words. If this is applied, the argument df is ignored.
+        enabled (bool): Explicit opt-out switch. Set False to guarantee no-op behavior
+        when ControlledAugmenter is active.
         """
 
         self.alt_prob = alt_prob
         self.n_trans = n_trans
+        self.enabled = bool(enabled)
 
         self.transformations = [
             self.random_character_deletion,
@@ -60,15 +122,30 @@ class AttackerClass:
             # Always use frequency table when available
             df = None
 
-        if df is not None:
-            all_text = ' '.join(item for item in df['occ1'].unique())
+        self.word_list: list[str] = []
+        if df is not None and self.enabled:
+            occ_col: Any = df['occ1']
+            unique_vals = occ_col.unique() if hasattr(occ_col, "unique") else set(occ_col)
+            all_text = ' '.join(str(item) for item in unique_vals if item is not None)
             self.word_list = list(set(all_text.split()))
-            self.transformations.append(self.insert_random_word)
+            if self.word_list:
+                self.transformations.append(self.insert_random_word)
 
         self.word_freq_table = word_freq_table
 
-        if self.word_freq_table is not None:
+        if self.word_freq_table is not None and self.enabled:
             self.transformations.append(self.insert_random_word)
+
+    @property
+    def is_active(self) -> bool:
+        """True if this legacy attacker is enabled and has non-zero mutation probability."""
+        return bool(self.enabled and self.alt_prob > 0 and self.n_trans > 0)
+
+    def disable(self) -> "AttackerClass":
+        """Explicitly disable legacy attacks in-place to prevent stacking."""
+        self.enabled = False
+        self.alt_prob = 0.0
+        return self
 
     @staticmethod
     def random_character_deletion(sentence: str) -> str:
@@ -261,6 +338,8 @@ class AttackerClass:
         return sentence
 
     def attack(self, input_string: str) -> str:
+        if not self.enabled or self.alt_prob <= 0 or self.n_trans <= 0:
+            return input_string
         if random.random() > self.alt_prob:
             return input_string
 
@@ -288,7 +367,7 @@ class AttackerClass:
             if not isinstance(x, str):
                 raise TypeError("One or more elements were not strings")
 
-        if alt_prob == 0:  # Then don't waste time
+        if not self.enabled or alt_prob <= 0 or n_trans <= 0:  # Then don't waste time
             return x_string_copy
 
         # Augment strings
@@ -306,9 +385,15 @@ class AttackerClass:
         return x_string_copy
 
 
+# Alias preserved for callers referring to legacy Attacker directly.
+Attacker = AttackerClass
+
+
 def main():
     '''Test the AttackerClass
     '''
+    import pandas as pd  # Lazy import so module remains pure-Python importable
+
     df = pd.read_csv(r"Data/TOYDATA.csv", nrows=10)
     attacker = AttackerClass(df=df)
 

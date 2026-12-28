@@ -141,12 +141,12 @@ Purpose: Run prediction pipeline (cleaning, inference, CSV outputs, optional mer
 
 Recent behavior updates:
 
-- The PST lookup JSON prompt was removed in normal both-mode flow.
-- If --lookup is not passed, the built-in default path is used.
+- `--lookup` must be specified explicitly when predicting or formatting PST (no hidden fallback to obsolete OCCPAST lookup paths); under `--input-profile pst2_v2`, stale OCCPAST lookup paths (such as `predictions/occpast/updatedPST2CodeDict.json`) and archived legacy v1 digests are rejected explicitly.
+- Hard max-five predicted occupation codes (`<= 5`, retaining 9 components per code in `pst2_v2`) is enforced across formatter, decoder, API, CLI, export, and `format_preds.py`.
+- Output writes refuse to silently overwrite existing files unless `--overwrite` / `overwrite=True` is passed, and `pst2_v2` defaults to a separate `predicted_pst2_v2/` output directory rather than legacy `predicted/`.
 - If an input CSV is missing `occ1_original`, the script prompts for the column to use for prediction.
 - Interactive CSV selection accepts multiple files separated by commas, ranges, or `all`.
-- New format-only mode can skip inference and build final JSON from existing CSV outputs.
-- In format-only mode, if --hisco-csv / --pst-csv are omitted, the script auto-selects the most recent matching files.
+- Format-only mode can skip inference and build final JSON from existing CSV outputs (with optional `--run-metadata` sidecar pairing).
 - Output filenames are timestamp-aligned, and final merged JSON appends the PST model suffix: `_processedPredictions_<timestamp>_<model_name>.json`.
 
 Help:
@@ -239,3 +239,48 @@ Notes
 - Run commands from the repository root so imports of histocc resolve correctly.
 - Prefer python3 in this repository environment.
 - Use each script's --help for the complete and current flag list.
+
+PST2 Redesign (`pst2_v2`) & Migration Notes
+-------------------------------------------
+
+The PST2 redesign introduces an explicit, versioned `pst2_v2` profile while preserving archived checkpoints, HISCO behavior, and legacy JSON consumers behind explicit compatibility profiles.
+
+### Named Profiles & Contract Pinning
+
+- `pst2_v2`: Punctuation-preserving NFC + whitespace normalization (`histocc/input_profiles.py`), 5 slots × 9 comma-separated machine-code components (8-component codes right-zero-padded; exact external codes preserved by UUID via `histocc/pst2_lookup.py`), SHA-256 lookup digest pinning (`--expected-lookup-sha256`), pre-encoder source-aware no-signal screening (`histocc/no_signal.py`, status-only by default; opt-in singleton resolved dynamically by UUID), lossless row identity (`row_ordinal`, leading-zero IDs, `is_duplicate_id`), and strict HISCO isolation when running both systems on the same file.
+- `legacy_pst2_v1`: Freezes archived PST2 v1 preprocessing, 8-component code handling, and legacy JSON shape so archived weights never silently change behavior.
+- `legacy_hisco`: Keeps HISCO preprocessing, formatting, and outputs independently configurable and completely isolated from PST2 lookup and no-signal rules.
+
+### Inference, Export & Streaming (`predict_OCCPAST.py` / `format_preds.py`)
+
+- Explicit export modes: `--output-mode record` (1:1 row-order preserving output) or `--output-mode dictionary` (grouped by `(lang, model_text)` with original variants and row links).
+- Strict `pst2_v2` contract enforcement: at most 5 predicted occupation codes (`--max-num-codes <= 5`, `--strict-slot-cap` optional on `format_preds.py`), 9-component exact UUID round-trip without trailing-zero guessing, rejection of stale OCCPAST lookup paths and legacy v1 lookup digests (with optional `--allowed-data-root` containment), and no silent output overwrites without `--overwrite`.
+- Source-aware pre-encoder screening: `--source-policy {auto,none,free_text,numeric_id}` (never applied to HISCO) and optional `--emit-no-signal-singleton` (default off).
+- Streaming & bounded caching: `--chunksize`, `--cache-max-entries`, `--cache-sqlite`, optional `--calibrator`, and `RunMetadata` sidecar pairing (`--run-metadata`) for `--format-only`, with cache keys sensitive to weights, profile, policy, lookup SHA-256, decoding options (`max_num_codes`), calibration version, language, and normalized text.
+- Benchmarking: `python3 -m histocc.benchmark_inference --smoke` verifies end-to-end throughput, memory, cache hits, and output parity.
+
+### Training (`finetune.py`) & Tracked Launch Example
+
+- Use the sanitized tracked template `slurm_finetune_pst2_v2.example.sbatch` for new PST2 v2 runs (the local `slurm_finetune_pst2.sbatch` is preserved unchanged for historical reference).
+- Recommended `pst2_v2` flags: `--input-profile pst2_v2 --target-cols pst2_1 pst2_2 pst2_3 pst2_4 pst2_5 --block-size 9 --use-within-block-sep --all-codes-file <scheme.csv> --all-codes-col label --pst2-lookup <PST2_Code_Lookup.json> --expected-lookup-sha256 <sha256> --loss-objective canonical_pst2 --sampler-mode joint_stratified --augmentation-mode controlled_pilot --eval-free-decoding`.
+- Under `pst2_v2`, `--drop-bad-labels`, `--min-double-ratio >= 0.85`, `--augmentation-mode legacy`, and implicit column-0 scheme inference are rejected explicitly in favor of quarantine ledgers (`histocc/target_prep.py`), cache/artifact manifests (`histocc/artifact_manifest.py`), and atomic checkpoints (`last.bin`, `best_val.bin`, lightweight `inference_weights.bin` + `artifact_manifest.json`).
+
+### Rollback Path (Archived Checkpoints & Legacy JSON Consumers)
+
+- Archived PST2 v1 checkpoints continue to load under the default `--input-profile legacy_pst2_v1` (using `resolve_legacy_checkpoint_metadata` and `predictions/occpast/updatedPST2CodeDict.json`).
+- Existing JSON consumers expecting legacy `{string, predictions: [{uris, conf}]}` entries can keep calling `format_preds.py --profile legacy_pst2_v1` (the default).
+- Opt-in architectural extensions in `Seq2SeqMixerOccCANINE` (`--use-encoder-padding-mask`, `--enable-abstention-head`, `--enable-count-head`) all default to `False` so archived `state_dict` keys remain 100% compatible.
+
+### Package G Legacy Removal & Retention Inventory
+
+- **Removed:**
+  - `histocc/put_occ_in_sentence.py` — 0 in-repo callers/exports; executed a model-loading demo at import time (recoverable from Git history if ever needed).
+- **Retained for external/cluster/checkpoint compatibility:**
+  - `train.py` (fixed `args.dropout` vs undefined `args.dropout_rate` bug) and `histocc/trainer.py` (standalone flat training; `trainer_loop` lazy-exported by `histocc`).
+  - `histocc/seq2seq_wrapper.py`, `histocc/seq2seq_engine.py`, and `histocc/loss/sequence_loss.py` (standalone sequence training; `Seq2SeqCrossEntropy` lazy-exported by `histocc.loss` and `histocc`).
+  - `train_mixer.py` (separate training entrypoint; `finetune.py` now imports `load_states` directly from `histocc.utils.io`).
+  - `finetune-2.py` (forwarding shim to `finetune.main()` for cluster script compatibility) and local `slurm_finetune_pst2.sbatch`.
+  - `Data/Key.csv` (root copy identical to packaged `histocc/Data/Key.csv`), `histocc/version.py`, `histocc/adversarial_occupations.py` (retained alongside `histocc/negative_pool.py`), and `predictions/occpast/updatedPST2CodeDict.json` (archived `legacy_pst2_v1` lookup).
+- **Migrated tests:**
+  - `tests/test_finetune_args.py`, `tests/test_dataloader_args.py`, and `tests/test_warmup_pct.py` now test real `finetune.py` CLI/DataLoader behavior instead of already-absent `finetune_with_wrapper.py` and `train_v2.py`, while preserving surviving checks for `train.py`, `train_mixer.py`, `seq2seq_mixer_engine.py`, `seq2seq_wrapper.py`, and `prediction_assets.py`.
+  - `tests/test_format_preds.py` and `tests/test_predict_occpast.py` are split by compatibility profile (`legacy_pst2_v1` vs `pst2_v2`) and export mode (`record` vs `dictionary`).
