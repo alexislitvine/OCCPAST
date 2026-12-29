@@ -372,6 +372,16 @@ CMD_ARGS+=(
 if [[ "${QUOTA_CONTROL:-0}" == 1 ]]; then
   CMD_ARGS+=(--quota-control)
 fi
+if [[ "${QUOTA_RESUME_PAUSED:-0}" == 1 ]]; then
+  CMD_ARGS+=(--quota-resume-paused)
+fi
+if [[ "${QUOTA_HOLD_STAGE:-0}" == 1 ]]; then
+  CMD_ARGS+=(--quota-hold-stage)
+fi
+if [[ -n "${QUOTA_RESUME_STAGE:-}" ]]; then
+  CMD_ARGS+=(--quota-resume-stage "$QUOTA_RESUME_STAGE")
+fi
+CMD_ARGS+=(--quota-initial-cap "${QUOTA_INITIAL_CAP:-12000}")
 if [[ -n "${QUOTA_LATE_GRAD_ACCUM:-}" ]]; then
   CMD_ARGS+=(--quota-late-grad-accum "$QUOTA_LATE_GRAD_ACCUM")
 fi

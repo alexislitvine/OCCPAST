@@ -413,6 +413,14 @@ def parse_args(argv: list[str] | None = None):
                         help='Use full free-decoding validation to move from 90%% to 50%% to 20%%.')
     parser.add_argument('--quota-control', action='store_true',
                         help='Hold the first transition snapshot at 90%% for two full evaluations.')
+    parser.add_argument('--quota-resume-paused', action='store_true',
+                        help='Explicitly resume a controller pause from last.bin and reset its gate window.')
+    parser.add_argument('--quota-hold-stage', action='store_true',
+                        help='Keep the selected quota fixed for a matched continuation control.')
+    parser.add_argument('--quota-resume-stage', type=int, choices=[0, 1, 2], default=None,
+                        help='Quota stage for an explicitly reviewed paused-checkpoint continuation.')
+    parser.add_argument('--quota-initial-cap', type=int, default=12000,
+                        help='Maximum applied updates at stage 0 before a gate pause.')
     parser.add_argument('--quota-late-grad-accum', type=int, default=None,
                         help='Optional accumulation after a successful full pass in the 50%% stage.')
     parser.add_argument('--sampler-phase', type=str, choices=[PHASE_NATURAL, PHASE_GENTLE_BOOST, PHASE_MULTI_TARGET_QUOTA, PHASE_FINAL_NATURAL], default=None, help='Initial JointStratifiedBatchSampler phase (pst2_v2 defaults to multi_target_quota).')
@@ -728,6 +736,8 @@ def parse_args(argv: list[str] | None = None):
             raise ValueError("Use the original accumulation for a matched control")
     elif args.quota_late_grad_accum is not None or args.quota_control:
         raise ValueError("Quota experiments require gate_staged")
+    if args.quota_resume_stage is not None and not args.quota_resume_paused:
+        raise ValueError("--quota-resume-stage requires --quota-resume-paused")
 
     if not (0.0 < args.sampler_max_multi_code_share <= 1.0):
         raise ValueError(
@@ -1888,7 +1898,9 @@ def main():
         settings = {name: getattr(args, name) for name in fields}
         settings.update(world_size=world_size, total_steps=total_optimizer_steps,
                         late_accum=args.quota_late_grad_accum, split=split_fingerprint,
-                        control=args.quota_control)
+                        control=args.quota_control, resume_paused=args.quota_resume_paused,
+                        resume_stage=args.quota_resume_stage, initial_quota_cap=args.quota_initial_cap,
+                        hold_quota=args.quota_hold_stage)
         if resume_checkpoint_state is not None:
             curriculum = Curriculum.restore(settings, saved_controller)
             step = int(resume_checkpoint_state["step"])

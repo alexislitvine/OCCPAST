@@ -74,6 +74,26 @@ class Curriculum:
                 obj.advance(obj.snapshot_step)
             obj.snapshot_action = ""
             obj.snapshot_step = 0
+        if obj.pause and config.get("resume_paused"):
+            resume_step = obj.attempts
+            resume_stage = int(config.get("resume_stage", obj.stage))
+            if resume_stage not in range(len(QUOTAS)):
+                raise ValueError("Invalid staged resume quota")
+            old_stage = obj.stage
+            obj.stage = resume_stage
+            obj.config = dict(config)
+            obj.entered = resume_step
+            obj.pause = ""
+            obj.pending = ""
+            obj.history = []
+            obj.reasons = []
+            obj.regressions = 0
+            obj.skips = 0
+            obj.last_full = resume_step - (resume_step % int(config["eval_interval"]))
+            obj.next_eval = obj.last_full + int(config["eval_interval"])
+            obj.transitions.append(dict(action="reviewed_resume", decision_step=resume_step,
+                                        after_step=resume_step, from_stage=old_stage,
+                                        quota=self.quota))
         if obj.config != config:
             raise ValueError("Incompatible staged checkpoint, schedule or thresholds")
         return obj
@@ -125,6 +145,8 @@ class Curriculum:
             scores = [item["metrics"]["f1"] for item in self.history]
             if max(scores) - min(scores) > lim["spread"] + 1e-12 or scores[-1] < scores[0] - lim["drift"] - 1e-12:
                 self.reasons.append("unstable_f1")
+        if self.config.get("hold_quota"):
+            return
         if self.control_remaining:
             self.control_remaining -= 1
             if not self.control_remaining:
@@ -136,7 +158,7 @@ class Curriculum:
             self.pending = "accumulate"
         elif self.stage < 2 and not self.reasons and step - self.entered >= lim["dwell"]:
             self.pending = "reduce"
-        elif self.stage == 0 and step >= lim["cap"]:
+        elif self.stage == 0 and step >= int(self.config.get("initial_quota_cap", lim["cap"])):
             self.pause = "Initial quota reached its update cap without stability"
         if self.pending:
             self.decision_step = step
