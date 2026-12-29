@@ -3641,7 +3641,7 @@ def evaluate(
     lang_metrics: dict[str, Any] = {}
     flat_n = sum(lang_flat_n.values())
     lang_metrics["flat_exact_overall"] = sum(lang_flat.values()) / flat_n if flat_n else None
-    lang_metrics["teacher_forced_overall"] = eval_seq_acc / 100 if acc_denom else None
+    lang_metrics["teacher_forced_overall"] = eval_seq_acc_avg / 100 if acc_denom else None
     for lang in sorted(lang_count.keys()):
         cnt = lang_count[lang]
         lang_metrics[f'seq_acc_{lang}'] = (lang_seq_sum[lang] / cnt) if cnt > 0 else 0.0

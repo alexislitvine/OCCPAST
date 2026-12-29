@@ -2038,11 +2038,11 @@ class TestPackageETorchComponents(unittest.TestCase):
 
         def decode(batch):
             self.assertFalse({"gold_num_codes", "true_codes", "targets_linear"} & batch.keys())
-            return dict(codes=[["A"] for _ in batch["record_id"]])
+            return dict(codes=[["1,0,0,0,0,0,0,0,0"] for _ in batch["record_id"]])
 
         def collate(items):
             batch = torch.utils.data.default_collate(items)
-            batch["true_codes"] = [("A",) for _ in items]
+            batch["true_codes"] = [("1,0,0,0,0,0,0,0,0",) for _ in items]
             return batch
 
         dataset = [dict(record_id=str(i), lang="en", disposition="valid", raw_text="farmer",
@@ -2069,13 +2069,76 @@ class TestPackageETorchComponents(unittest.TestCase):
                 report = result["free_decode_report"]
                 self.assertTrue(model.training)
                 self.assertEqual(report.metrics["overall"]["support"], size)
-                self.assertEqual(report.metrics["overall"]["exact_set_match_end_to_end"], 1.)
+                self.assertEqual(report.metrics["overall"]["exact_set_match_end_to_end"], 1., report.metrics["overall"])
                 self.assertEqual(result["lang_metrics"]["flat_support_en"], size)
                 record_validation(folder, step, 2 * step, report, result["lang_metrics"],
                                   "fixture", dict(grad_accum_steps=2), .001, None, .1, False)
             html = (Path(folder) / "progress.html").read_text(encoding="utf-8")
             self.assertIn("Full validation", html)
             self.assertIn("Panel validation", html)
+
+    def test_replay_first_eval_before_next_batch_and_flush_partial_window(self):
+        from unittest.mock import patch
+        from histocc.quota_schedule import Curriculum
+        from histocc.samplers import SamplerRecordMeta
+        from histocc.seq2seq_mixer_engine import train_one_epoch
+
+        class Tiny(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.tensor(1.))
+
+            def forward(self, input_ids, target, **kwargs):
+                return self.weight.expand(*target.shape, 16), self.weight.expand(len(target), 1)
+
+        model = Tiny()
+        optimizer = torch.optim.AdamW(model.parameters())
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.)
+        meta = [SamplerRecordMeta(index=i, lang="en", source_family=str(i),
+                                  distinct_code_count=2, source_dataset="src") for i in range(12)]
+        cfg = JointSamplerConfig.for_pst2_v2(batch_size=2, total_draws=6, seed=1)
+        sampler = JointStratifiedBatchSampler(meta, config=cfg)
+        sampler.set_quota_stage(0)
+        rows = [dict(input_ids=torch.ones(3, dtype=torch.long), attention_mask=torch.ones(3),
+                     gold_num_codes=2, targets_linear=torch.ones(1),
+                     targets_seq2seq=torch.tensor([BOS_IDX] + [5] * 18 + [PAD_IDX] * 27 + [EOS_IDX]))
+                for _ in meta]
+        loader = torch.utils.data.DataLoader(rows, batch_sampler=sampler)
+        phase = dict(phase_name="base", start_step=0, grad_accum_steps=2, per_gpu_batch_size=2,
+                     world_size=1, optimizer_steps_per_epoch=2, lr_multiplier=1.)
+        state = dict(curriculum=Curriculum({}, next_eval=1), grad_accum_steps=2, active_phase_index=0,
+                     pending_switch=False, training_schedule=[phase])
+        with tempfile.TemporaryDirectory() as folder:
+            args = dict(model=model, optimizer=optimizer, scheduler=scheduler,
+                        loss_fn=lambda **kw: kw["out_linear"].mean(), device=torch.device("cpu"),
+                        train_sampler=sampler, data_loader=loader, data_loader_eval=loader,
+                        eval_interval=1, full_val_interval=2, frozen_val_panel=object(), save_dir=folder,
+                        eval_free_decoding=True, late_phase_state=state, total_steps=2,
+                        enforce_min_multi_target_quota=True)
+            target = "histocc.seq2seq_mixer_engine.evaluate"
+            with patch(target, side_effect=RuntimeError("interrupted")), self.assertRaisesRegex(RuntimeError, "interrupted"):
+                train_one_epoch(current_step=0, **args)
+            saved = torch.load(Path(folder) / "last.bin", weights_only=False)
+            self.assertEqual(saved["sampler_state"]["cursor"], 2)
+            sampler.load_state_dict(saved["sampler_state"])
+            controller = Curriculum.restore({}, saved["active_schedule_state"]["curriculum"])
+            self.assertEqual(controller.pending_eval, 1)
+            state["curriculum"] = controller
+            calls = []
+
+            def evaluation(**kw):
+                calls.append((kw["is_full_validation"], int(optimizer.state[model.weight]["step"])))
+                report = types.SimpleNamespace(is_full_validation=kw["is_full_validation"],
+                                               metrics=TestStagedQuota.report())
+                return dict(val_loss=0., val_loss_linear=0., val_loss_seq2seq=0.,
+                            seq_acc=0., token_acc=0., flat_acc=0., free_decode_report=report)
+
+            with patch(target, side_effect=evaluation), patch("histocc.seq2seq_mixer_engine.record_validation"):
+                end = train_one_epoch(current_step=1, current_micro_step=2, **args)
+            self.assertEqual(calls, [(False, 1), (True, 2)])
+            self.assertEqual(end, (2, 3))
+            self.assertEqual(controller.last_full, 2)
+            self.assertEqual(controller.draws, 6)
 
     def test_canonical_sequence_loss_and_pst2_mixer_loss_all_edge_cases(self):
         from histocc.loss.order_invariant import BlockOrderInvariantLoss, CanonicalPST2SequenceLoss
