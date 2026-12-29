@@ -18,7 +18,7 @@ Implements Packages C3, C4, and N4 in OCCPAST while preserving the legacy
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import importlib.util
 import math
@@ -605,6 +605,7 @@ class _SliceCounters:
     per_code_fn: dict[str, int] = field(default_factory=dict)
     count_confusion: dict[str, int] = field(default_factory=dict)
 
+    gate_counts: Counter = field(default_factory=Counter)
     single_true_rows: int = 0
     single_exact_matches: int = 0
     false_multiple_on_singles: int = 0
@@ -648,6 +649,30 @@ class _SliceCounters:
         hit_slot_cap: bool = False,
     ) -> None:
         self.total_rows += 1
+
+        # These denominators include routed rows. A rejection on a true pair is a miss.
+        counts = self.gate_counts
+        accepted = (disposition == "eligible" and not
+                    (is_invalid or lookup_failed or is_duplicate or routed_for_review))
+        n = eval_res.true_count
+        multiple = accepted and eval_res.pred_count >= 2
+        if n == 1:
+            counts["single"] += 1
+            counts["fp"] += int(multiple)
+        elif n >= 2:
+            counts["multi"] += 1
+            counts[f"support_{n}"] += 1
+            counts[f"exact_{n}"] += int(accepted and eval_res.exact_set_match)
+            counts[f"missed_{n}"] += n - (int(eval_res.tp) if accepted else 0)
+            counts["tp"] += int(multiple)
+            counts["gold_codes"] += n
+            counts["correct_codes"] += int(eval_res.tp) if accepted else 0
+            counts["exact"] += int(accepted and eval_res.exact_set_match)
+            if n == 2:
+                counts["double"] += 1
+                counts["double_tp"] += int(multiple)
+                counts["pair"] += int(accepted and eval_res.exact_set_match)
+                counts["collapsed"] += int(accepted and eval_res.pred_count == 1)
 
         if disposition == "eligible":
             self.eligible_rows += 1
@@ -783,6 +808,7 @@ class _SliceCounters:
         for k, v in other.count_confusion.items():
             self.count_confusion[k] = self.count_confusion.get(k, 0) + v
 
+        self.gate_counts.update(other.gate_counts)
         self.single_true_rows += other.single_true_rows
         self.single_exact_matches += other.single_exact_matches
         self.false_multiple_on_singles += other.false_multiple_on_singles
@@ -839,6 +865,7 @@ class _SliceCounters:
             "per_code_fp": dict(sorted(self.per_code_fp.items())),
             "per_code_fn": dict(sorted(self.per_code_fn.items())),
             "count_confusion": dict(sorted(self.count_confusion.items())),
+            "gate_counts": dict(self.gate_counts),
             "single_true_rows": self.single_true_rows,
             "single_exact_matches": self.single_exact_matches,
             "false_multiple_on_singles": self.false_multiple_on_singles,
@@ -892,6 +919,7 @@ class _SliceCounters:
             per_code_fp={str(k): int(v) for k, v in state.get("per_code_fp", {}).items()},
             per_code_fn={str(k): int(v) for k, v in state.get("per_code_fn", {}).items()},
             count_confusion={str(k): int(v) for k, v in state.get("count_confusion", {}).items()},
+            gate_counts=Counter(state.get("gate_counts", {})),
             single_true_rows=int(state.get("single_true_rows", 0)),
             single_exact_matches=int(state.get("single_exact_matches", 0)),
             false_multiple_on_singles=int(state.get("false_multiple_on_singles", 0)),
@@ -919,6 +947,30 @@ class _SliceCounters:
             extra_and_wrong_code_rows=int(state.get("extra_and_wrong_code_rows", 0)),
             error_type_counts={str(k): int(v) for k, v in state.get("error_type_counts", {}).items()},
         )
+
+    def gate_summary(self):
+        c = self.gate_counts
+
+        def ratio(num, denom):
+            return num / denom if denom else None
+
+        return {
+            "single": c["single"], "multi": c["multi"], "double": c["double"],
+            "precision": ratio(c["tp"], c["tp"] + c["fp"]),
+            "recall": ratio(c["tp"], c["multi"]),
+            "f1": ratio(2 * c["tp"], c["multi"] + c["tp"] + c["fp"]) if c["multi"] else None,
+            "false_multiple": ratio(c["fp"], c["single"]),
+            "double_recall": ratio(c["double_tp"], c["double"]),
+            "pair_exact": ratio(c["pair"], c["double"]),
+            "pair_to_single": ratio(c["collapsed"], c["double"]),
+            "code_recall": ratio(c["correct_codes"], c["gold_codes"]),
+            "multi_exact": ratio(c["exact"], c["multi"]),
+            "by_count": {
+                str(n): dict(support=c[f"support_{n}"], missed_codes=c[f"missed_{n}"],
+                             exact=ratio(c[f"exact_{n}"], c[f"support_{n}"]))
+                for n in range(2, HARD_MAX_PREDICTED_CODES + 1)
+            },
+        }
 
     def summarize(self) -> dict[str, Any]:
         micro_p, micro_r, micro_f1 = _compute_prf(self.tp, self.fp, self.fn)
@@ -981,6 +1033,7 @@ class _SliceCounters:
 
         return {
             "support": self.total_rows,
+            "gate": self.gate_summary(),
             "eligible_support": self.eligible_rows,
             "routed_rows": routed_rows,
             "exact_set_match": _safe_div(

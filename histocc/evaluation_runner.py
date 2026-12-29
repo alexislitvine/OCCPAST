@@ -60,6 +60,7 @@ from .eval_metrics import (
     DistributedMetricAccumulator,
     EvalRecord,
     canonicalize_code_set,
+    check_distributed_errors,
     has_unicode_punctuation,
     strict_order_invariant_accuracy,
 )
@@ -2011,6 +2012,22 @@ def _disposition_from_no_signal(decision: NoSignalDecision) -> tuple[str, str, b
     return DISPOSITION_ELIGIBLE, "decode", False
 
 
+@contextmanager
+def synchronized_evaluation_work(enabled, process_group=None):
+    """Join local errors before peers enter metric collectives."""
+    if not enabled or dist is None or not dist.is_available() or not dist.is_initialized():
+        yield
+        return
+    errors = []
+    try:
+        yield
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    failures = check_distributed_errors(errors, rank=dist.get_rank(), process_group=process_group)
+    if failures:
+        raise RuntimeError(f"Evaluation failed before reduction: {failures}")
+
+
 def run_free_decoding_evaluation(
     batches: Iterable[Mapping[str, Any] | Sequence[EvalRecord | Mapping[str, Any]]],
     decoder: Any,
@@ -2120,7 +2137,7 @@ def run_free_decoding_evaluation(
                 return [val] * n
         return [default] * n
 
-    with preserve_model_training_mode(model):
+    with synchronized_evaluation_work(sync_distributed, process_group), preserve_model_training_mode(model):
         for raw_batch in batches:
             batch, batch_size = _normalize_batch(raw_batch)
             if batch_size == 0:
@@ -2142,6 +2159,9 @@ def run_free_decoding_evaluation(
             rare_labels = _col(batch, "is_rare_label", "rare_label", "rare_labels", default=None, n=batch_size)
             title_novelties = _col(batch, "title_novelty", "title_novelties", default=None, n=batch_size)
             row_dispositions = _col(batch, "row_status", "row_disposition", "row_dispositions", default=DISPOSITION_ELIGIBLE, n=batch_size)
+            if "disposition" in batch and not any(k in batch for k in ("row_status", "row_disposition", "row_dispositions")):
+                names = {"valid": DISPOSITION_ELIGIBLE, "empty": DISPOSITION_ROUTED_MISSING}
+                row_dispositions = [names.get(d, d) for d in _col(batch, "disposition", n=batch_size)]
             is_overflows = _col(batch, "is_overflow", "is_overflows", default=False, n=batch_size)
             needs_reviews = _col(batch, "routed_for_review", "needs_review", "needs_reviews", default=False, n=batch_size)
             lookup_faileds = _col(batch, "lookup_failed", "lookup_faileds", default=False, n=batch_size)

@@ -15,6 +15,17 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 class TestFinetuneArgParsing(unittest.TestCase):
     """Test that argument parsing works correctly for finetune scripts."""
     
+    def test_gate_staged_requires_compatible_evaluations(self):
+        from finetune import parse_args
+        args = ["--input-profile", "pst2_v2", "--eval-interval", "1000"]
+        self.assertEqual(parse_args(args).quota_schedule_mode, "fixed")
+        args.extend(["--quota-schedule-mode", "gate_staged", "--full-val-interval", "2000"])
+        self.assertEqual(parse_args(args).quota_schedule_mode, "gate_staged")
+        for extra in [["--full-val-interval", "2500"], ["--no-eval-free-decoding"],
+                      ["--late-grad-accum", "4"], ["--sampler-final-natural-start-step", "5000"]]:
+            with self.assertRaises(ValueError):
+                parse_args(args + extra)
+
     def test_finetune_py_args(self):
         """Test that finetune.py accepts --num-workers and --use-amp arguments."""
         # We can't import finetune.py directly because it needs torch

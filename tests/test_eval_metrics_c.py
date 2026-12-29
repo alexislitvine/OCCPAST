@@ -1052,6 +1052,24 @@ class TestDisaggregatedAndDenominatorsC4(unittest.TestCase):
         self.assertEqual(rep["by_has_punctuation"]["with_punctuation"]["support"], 1)
         self.assertEqual(rep["by_has_punctuation"]["without_punctuation"]["support"], 11)
 
+    def test_gate_distinguishes_detection_recovery_and_routing(self):
+        acc = DistributedMetricAccumulator(slot_capacity=5, known_languages=["cy", "en"])
+        for pred, gold, status in [(["A", "B"], ["A"], "eligible"),
+                                   (["A", "B"], ["A", "B"], "eligible"),
+                                   (["A", "C"], ["A", "B"], "eligible"),
+                                   (["A"], ["A", "B"], "eligible"),
+                                   ([], ["A", "B"], DISPOSITION_ROUTED_NO_SIGNAL)]:
+            acc.update(EvalRecord(pred_codes=pred, true_codes=gold, lang="en", row_status=status))
+        metrics = acc.compute()
+        gate = metrics["overall"]["gate"]
+        self.assertEqual(gate["double"], 4)
+        self.assertEqual(gate["double_recall"], .5)
+        self.assertEqual(gate["pair_exact"], .25)
+        self.assertEqual(gate["pair_to_single"], .25)
+        self.assertEqual(gate["code_recall"], .5)
+        self.assertEqual(gate["false_multiple"], 1.)
+        self.assertIsNone(metrics["by_lang"]["cy"]["gate"]["recall"])
+
     def test_end_to_end_vs_eligible_denominators_and_aggregate_share_error(self):
         acc = DistributedMetricAccumulator(slot_capacity=5)
         # 2 eligible rows (both exact -> eligible accuracy = 1.0)

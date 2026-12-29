@@ -931,6 +931,7 @@ class JointStratifiedBatchSampler(_TorchSampler):
         self.epoch: int = 0
         self.step: int = 0
         self.phase: str = self.config.phase
+        self._stage: int | None = None
         self._cursor: int = 0
         self.last_plan: GlobalBatchPlan | None = None
         self.last_audit_report: SamplerAuditReport | None = None
@@ -938,6 +939,24 @@ class JointStratifiedBatchSampler(_TorchSampler):
         # Fail fast BEFORE training starts if the binding >=0.90 quota is infeasible!
         if self.config.enforce_min_multi_target_quota:
             self.validate_pre_training_feasibility()
+
+    @property
+    def active_quota(self) -> float:
+        if self._stage is None:
+            return float(self.config.min_multi_code_share)
+        from .quota_schedule import QUOTAS
+        return QUOTAS[self._stage]
+
+    def set_quota_stage(self, stage: int | None) -> None:
+        """The configured 90% contract stays intact for fixed-mode samplers."""
+        from .quota_schedule import QUOTAS
+        if stage is not None and (
+            stage not in range(len(QUOTAS)) or self.config.min_multi_code_share != QUOTAS[0]
+            or not self.config.enforce_min_multi_target_quota
+            or self.config.phase != PHASE_MULTI_TARGET_QUOTA
+        ):
+            raise ValueError("Invalid stage or incompatible sampler for gate_staged")
+        self._stage = stage
 
     def validate_pre_training_feasibility(
         self,
@@ -956,8 +975,8 @@ class JointStratifiedBatchSampler(_TorchSampler):
           across all checked epochs, all configured grad_accum_steps in training_schedule,
           and final_natural phase (when scheduled).
         """
-        quota = float(self.config.min_multi_code_share)
-        if self.config.enforce_min_multi_target_quota and quota < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+        quota = self.active_quota
+        if self._stage is None and self.config.enforce_min_multi_target_quota and quota < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
             raise MultiTargetQuotaError(
                 f"Configured min_multi_code_share ({quota:.4f}) is below binding minimum "
                 f"{MIN_MULTI_TARGET_DRAW_QUOTA:.2f}.",
@@ -2010,7 +2029,8 @@ class JointStratifiedBatchSampler(_TorchSampler):
         """Build ONE deterministic global batch plan and shard it cleanly to ``self.rank``."""
         use_epoch = self.epoch if epoch is None else int(epoch)
         eff_phase = self._effective_phase(use_epoch)
-        rng = _make_plan_rng(self.seed, use_epoch, salt="d2_joint_plan")
+        salt = "d2_joint_plan" if not self._stage else f"d2_joint_plan_stage_{self._stage}"
+        rng = _make_plan_rng(self.seed, use_epoch, salt=salt)
 
         if self.config.total_draws is not None:
             requested_total = int(self.config.total_draws)
@@ -2018,7 +2038,7 @@ class JointStratifiedBatchSampler(_TorchSampler):
             requested_total = len(self._ordinary_records)
 
         family_draws: Counter[str] = Counter()
-        active_quota = float(self.config.min_multi_code_share)
+        active_quota = self.active_quota
 
         if active_quota > 0.0:
             global_indices_list, cap_exhausted = self._build_quota_enforced_global_indices(

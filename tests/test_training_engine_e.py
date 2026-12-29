@@ -249,6 +249,85 @@ def _build_synthetic_pst2_lookup() -> PST2Lookup:
 # ===========================================================================
 
 
+class TestStagedQuota(unittest.TestCase):
+    @staticmethod
+    def report(lang_recall=.92, **changes):
+        gate = dict(f1=.91, recall=.92, double_recall=.90, code_recall=.66,
+                    pair_exact=.32, multi_exact=.31, false_multiple=.02)
+        gate.update(changes)
+        return dict(overall=dict(gate=gate), by_lang={
+            "en": dict(gate=dict(multi=50, recall=lang_recall)),
+            "cy": dict(gate=dict(multi=0, recall=None)),
+        })
+
+    def test_pending_resume_and_regression(self):
+        from histocc.quota_schedule import Curriculum
+        c = Curriculum(dict(seed=42))
+        for step in (2000, 4000, 4000, 6000):
+            c.observe(step, self.report())
+        self.assertEqual((c.pending, c.quota), ("reduce", .9))
+        with self.assertRaises(ValueError):
+            Curriculum.restore(dict(seed=43), c.state())
+        saved = Curriculum.restore(c.config, c.state())
+        saved.advance(6123)
+        saved.advance(6123)
+        self.assertEqual((saved.quota, saved.entered, saved.pending), (.5, 6123, ""))
+        saved.observe(8000, self.report(lang_recall=.71))
+        self.assertFalse(saved.pause)
+        saved.observe(10000, self.report(pair_exact=.26))
+        self.assertTrue(saved.pause)
+        self.assertFalse(saved.pending)
+
+    def test_explicit_transition_forks(self):
+        from histocc.quota_schedule import Curriculum
+        c = Curriculum(dict(control=False, late_accum=None))
+        for step in (2000, 4000, 6000):
+            c.observe(step, self.report())
+        c.snapshot_action, c.snapshot_step = c.pending, 6123
+        snapshot = c.state()
+        control = Curriculum.restore(dict(control=True, late_accum=None), snapshot)
+        treatment = Curriculum.restore(dict(control=False, late_accum=4), snapshot)
+        self.assertEqual(treatment.quota, .5)
+        self.assertFalse(treatment.accumulated)
+        self.assertFalse(control.pending)
+        for step in (8000, 10000):
+            control.observe(step, self.report())
+            control.advance(step)
+        self.assertTrue(control.pause)
+        self.assertEqual(control.quota, .9)
+        self.assertEqual(c.state(), snapshot)
+
+    def test_reject_unstable_unsupported_or_collapsed(self):
+        from histocc.quota_schedule import Curriculum
+        for bad in [dict(recall=0.), dict(false_multiple=1.), dict(f1=.94),
+                    dict(pair_exact=None), dict(double_recall=.6), dict(code_recall=.15)]:
+            c = Curriculum({})
+            for step in range(2000, 12001, 2000):
+                c.observe(step, self.report(**(bad if step % 4000 == 0 else {})))
+                self.assertFalse(c.pending)
+            self.assertTrue(c.pause)
+
+    def test_separate_accumulation_and_quota_changes(self):
+        from histocc.quota_schedule import Curriculum
+        c = Curriculum(dict(late_accum=4))
+        for step in range(2000, 14001, 2000):
+            c.observe(step, self.report())
+            c.advance(step)
+        self.assertEqual([e["effective_step"] for e in c.transitions], [6001, 8001, 14001])
+        self.assertEqual([e["quota"] for e in c.transitions], [.5, .5, .2])
+
+    def test_consumed_cursor_wins_over_prefetched_position(self):
+        from histocc.seq2seq_mixer_engine import _extract_sampler_state
+
+        class Prefetched:
+            def state_dict(self):
+                return dict(cursor=25, epoch=3)
+
+        state = _extract_sampler_state(Prefetched(), epoch=2, sampler_cursor=17)
+        self.assertEqual(state, dict(cursor=17, epoch=2))
+
+
+
 class TestGradAccumAndAmpGuard(unittest.TestCase):
     def test_partial_window_normalization_math(self):
         self.assertAlmostEqual(compute_partial_window_grad_rescale(4, 4), 1.0)
@@ -1940,6 +2019,64 @@ class TestFinetuneAndSbatchExample(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch is required for tensor/autograd tests")
 class TestPackageETorchComponents(unittest.TestCase):
+    def test_sharded_eval_and_report(self):
+        """Also runnable under torchrun with three CPU/Gloo ranks and no network model."""
+        from datetime import timedelta
+        from histocc.evaluation_runner import select_frozen_validation_panel
+        from histocc.seq2seq_mixer_engine import evaluate
+        from histocc.training_report import record_validation
+
+        class Model(nn.Module):
+            def forward(self, input_ids, target, **kwargs):
+                return torch.zeros(*target.shape, 16), torch.ones(len(input_ids), 1)
+
+        class Loss:
+            def __call__(self, *args, **kwargs):
+                return torch.tensor(0.)
+
+            loss_fn_linear = loss_fn_seq2seq = __call__
+
+        def decode(batch):
+            self.assertFalse({"gold_num_codes", "true_codes", "targets_linear"} & batch.keys())
+            return dict(codes=[["A"] for _ in batch["record_id"]])
+
+        def collate(items):
+            batch = torch.utils.data.default_collate(items)
+            batch["true_codes"] = [("A",) for _ in items]
+            return batch
+
+        dataset = [dict(record_id=str(i), lang="en", disposition="valid", raw_text="farmer",
+                        input_ids=torch.ones(3, dtype=torch.long), attention_mask=torch.ones(3),
+                        gold_num_codes=1, targets_linear=torch.ones(1),
+                        targets_seq2seq=torch.tensor([BOS_IDX] + [5] * 9 + [PAD_IDX] * 36 + [EOS_IDX]))
+                   for i in range(11)]
+        model = Model()
+        dist = torch.distributed
+        distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+        if distributed:
+            dist.init_process_group("gloo", timeout=timedelta(seconds=60))
+            self.addCleanup(dist.destroy_process_group)
+        shard = torch.utils.data.DistributedSampler(dataset, shuffle=False) if distributed else None
+        loader = torch.utils.data.DataLoader(dataset, batch_size=3, sampler=shard, collate_fn=collate)
+        with tempfile.TemporaryDirectory() as folder:
+            for step, size in enumerate([7, 2, 11], 1):
+                panel = (select_frozen_validation_panel(dataset, panel_size=size, seed=42)
+                         if size < len(dataset) else None)
+                result = evaluate(model, loader, Loss(), torch.device("cpu"), run_probe=False,
+                                  free_decoder=decode, eval_free_decoding=True, panel=panel,
+                                  sync_distributed=distributed, known_languages=["en", "cy"],
+                                  is_full_validation=panel is None, return_full_dict=True)
+                report = result["free_decode_report"]
+                self.assertTrue(model.training)
+                self.assertEqual(report.metrics["overall"]["support"], size)
+                self.assertEqual(report.metrics["overall"]["exact_set_match_end_to_end"], 1.)
+                self.assertEqual(result["lang_metrics"]["flat_support_en"], size)
+                record_validation(folder, step, 2 * step, report, result["lang_metrics"],
+                                  "fixture", dict(grad_accum_steps=2), .001, None, .1, False)
+            html = (Path(folder) / "progress.html").read_text(encoding="utf-8")
+            self.assertIn("Full validation", html)
+            self.assertIn("Panel validation", html)
+
     def test_canonical_sequence_loss_and_pst2_mixer_loss_all_edge_cases(self):
         from histocc.loss.order_invariant import BlockOrderInvariantLoss, CanonicalPST2SequenceLoss
         from histocc.loss.mixer import PST2MixerLoss, measure_encoder_grad_contributions

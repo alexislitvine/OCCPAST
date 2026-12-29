@@ -409,6 +409,12 @@ def parse_args(argv: list[str] | None = None):
         default=None,
         help='Training sampler mode (pst2_v2 defaults to joint_stratified).',
     )
+    parser.add_argument('--quota-schedule-mode', choices=['fixed', 'gate_staged'], default='fixed',
+                        help='Use full free-decoding validation to move from 90%% to 50%% to 20%%.')
+    parser.add_argument('--quota-control', action='store_true',
+                        help='Hold the first transition snapshot at 90%% for two full evaluations.')
+    parser.add_argument('--quota-late-grad-accum', type=int, default=None,
+                        help='Optional accumulation after a successful full pass in the 50%% stage.')
     parser.add_argument('--sampler-phase', type=str, choices=[PHASE_NATURAL, PHASE_GENTLE_BOOST, PHASE_MULTI_TARGET_QUOTA, PHASE_FINAL_NATURAL], default=None, help='Initial JointStratifiedBatchSampler phase (pst2_v2 defaults to multi_target_quota).')
     parser.add_argument('--sampler-seed', type=int, default=42, help='Deterministic seed for JointStratifiedBatchSampler.')
     parser.add_argument('--min-multi-target-quota', type=float, default=None, help='Minimum training draw quota for examples with >=2 distinct PST2 targets (Req 2; defaults to 0.90 under pst2_v2, rejects < 0.90 when enforced).')
@@ -702,6 +708,26 @@ def parse_args(argv: list[str] | None = None):
             args.measure_baseline_before_train = False
         if args.require_measured_baseline is None:
             args.require_measured_baseline = False
+
+    if args.quota_schedule_mode == "gate_staged":
+        if (not is_pst2_v2 or not args.eval_free_decoding or
+                args.sampler_phase != PHASE_MULTI_TARGET_QUOTA or args.min_multi_target_quota != .90):
+            raise ValueError("gate_staged requires pst2_v2, free decoding and the initial 0.90 quota")
+        if (args.eval_interval <= 0 or not args.full_val_interval or args.full_val_interval <= 0
+                or args.full_val_interval % args.eval_interval or 12000 % args.full_val_interval
+                or args.full_val_interval > 4000):
+            raise ValueError("Full validation must be a multiple of eval interval and divide 12000 with >=3 passes")
+        if (args.sampler_final_natural_start_step is not None or args.late_phase_steps is not None
+                or args.late_phase_start_step is not None or args.late_phase_grad_accum_steps is not None
+                or args.late_phase_batch_sizes is not None or args.late_phase_lr_mults is not None
+                or args.late_grad_accum != 1 or args.late_lr_mult != 1 or args.late_warmup_steps):
+            raise ValueError("gate_staged owns phase changes. Remove legacy phase controls.")
+        if args.quota_late_grad_accum is not None and args.quota_late_grad_accum <= args.grad_accum_steps:
+            raise ValueError("--quota-late-grad-accum must exceed initial accumulation")
+        if args.quota_control and args.quota_late_grad_accum:
+            raise ValueError("Use the original accumulation for a matched control")
+    elif args.quota_late_grad_accum is not None or args.quota_control:
+        raise ValueError("Quota experiments require gate_staged")
 
     if not (0.0 < args.sampler_max_multi_code_share <= 1.0):
         raise ValueError(
@@ -1739,24 +1765,17 @@ def main():
         data_loader_train = DataLoader(
             dataset_train,
             batch_sampler=train_sampler,
+            generator=torch.Generator().manual_seed(args.sampler_seed),
             **dataloader_kwargs,
         )
-        if distributed:
-            val_sampler = DistributedSampler(dataset_val, shuffle=False)
-            data_loader_val = DataLoader(
-                dataset_val,
-                batch_size=args.per_gpu_batch_size,
-                shuffle=False,
-                sampler=val_sampler,
-                **dataloader_kwargs,
-            )
-        else:
-            data_loader_val = DataLoader(
-                dataset_val,
-                batch_size=args.per_gpu_batch_size,
-                shuffle=False,
-                **dataloader_kwargs,
-            )
+        data_loader_val = DataLoader(
+            dataset_val,
+            batch_size=args.per_gpu_batch_size,
+            shuffle=False,
+            sampler=DistributedSampler(dataset_val, shuffle=False) if distributed else None,
+            generator=torch.Generator().manual_seed(args.split_seed),
+            **dataloader_kwargs,
+        )
     elif distributed:
         if args.sampler_mode == 'balanced_language' or args.balanced_language_sampling:
             train_sampler = DistributedLanguageBalancedSampler(
@@ -1848,6 +1867,51 @@ def main():
         micro_batches_per_epoch=max(1, len(data_loader_train)),
     )
 
+    # Validate staged restart settings before replacing schedule or audit files.
+    from histocc.quota_schedule import Curriculum
+    curriculum = None
+    resume_checkpoint_state = None
+    last_checkpoint_path = os.path.join(args.save_path, 'last.bin')
+    saved_controller = None
+    if resolved_resume_mode in {"auto", "resume"} and os.path.isfile(last_checkpoint_path):
+        resume_checkpoint_state = load_checkpoint_cpu(last_checkpoint_path, weights_only=False)
+        saved_controller = (resume_checkpoint_state.get("active_schedule_state") or {}).get("curriculum")
+    if args.quota_schedule_mode == "gate_staged":
+        fields = ("per_gpu_batch_size", "grad_accum_steps", "learning_rate", "warmup_pct",
+                  "eval_interval", "full_val_interval", "eval_frozen_panel_size", "loss_objective",
+                  "use_amp", "freeze_encoder", "sampler_seed", "augmentation_mode", "aug_seed",
+                  "split_seed", "sampler_lang_smoothing_alpha", "sampler_max_repeats_per_family",
+                  "max_negative_share", "sampler_max_synthetic_share", "sampler_max_translation_share",
+                  "seq2seq_weight", "stop_loss_weight", "sampler_multi_code_boost",
+                  "sampler_max_multi_code_share", "aug_unk_lang_prob", "valid_pst2_decode_mode",
+                  "disallow_zero_at_block_start", "constrain_to_valid_pst2", "num_workers")
+        settings = {name: getattr(args, name) for name in fields}
+        settings.update(world_size=world_size, total_steps=total_optimizer_steps,
+                        late_accum=args.quota_late_grad_accum, split=split_fingerprint,
+                        control=args.quota_control)
+        if resume_checkpoint_state is not None:
+            curriculum = Curriculum.restore(settings, saved_controller)
+            step = int(resume_checkpoint_state["step"])
+            if curriculum.attempts < step or curriculum.next_eval != (
+                step if curriculum.pending_eval is not None else (step // args.eval_interval + 1) * args.eval_interval
+            ):
+                raise ValueError("Inconsistent staged optimizer or evaluation position")
+            if curriculum.pause:
+                raise ValueError(f"Paused training requires review before a new run: {curriculum.pause}")
+            required = ["optimizer", "scheduler", "sampler_state", "rng_states", "global_micro_step"]
+            if args.use_amp:
+                required.append("scaler")
+            if any(resume_checkpoint_state.get(k) is None for k in required) or any(
+                f"rank_{r}" not in resume_checkpoint_state["rng_states"] for r in range(world_size)
+            ):
+                raise ValueError("Incomplete staged checkpoint")
+        else:
+            if args.quota_control:
+                raise ValueError("--quota-control requires a copy of the first pre_transition.bin as last.bin")
+            curriculum = Curriculum(settings, next_eval=args.eval_interval)
+    elif saved_controller:
+        raise ValueError("Staged checkpoints require --quota-schedule-mode gate_staged")
+
     # Pre-training Req 3 feasibility check BEFORE model init/training!
     if isinstance(train_sampler, JointStratifiedBatchSampler) and args.enforce_min_multi_target_quota:
         preflight_audit = train_sampler.validate_pre_training_feasibility(
@@ -1859,6 +1923,20 @@ def main():
                 preflight_audit.to_dict(),
                 os.path.join(args.save_path, 'sampler_audit_preflight.json'),
             )
+
+        if args.quota_schedule_mode == "gate_staged":
+            from histocc.quota_schedule import QUOTAS
+            for stage, quota in enumerate(QUOTAS[1:], 1):
+                train_sampler.set_quota_stage(stage)
+                audit = train_sampler.validate_pre_training_feasibility(
+                    training_schedule=training_schedule + [{"grad_accum_steps": args.quota_late_grad_accum
+                                                              or args.grad_accum_steps}],
+                    num_workers=args.num_workers,
+                )
+                if is_main_process():
+                    print(f"Stage {stage} quota {quota:.0%} feasible, realized {audit.overall_multi_code_share:.2%}")
+                    atomic_write_json(audit.to_dict(), os.path.join(args.save_path, f"sampler_stage_{stage}.json"))
+            train_sampler.set_quota_stage(0)
 
     # Pre-launch D2 exposure budget calculation
     exposure_budget_dict: dict[str, Any] | None = None
@@ -1888,6 +1966,12 @@ def main():
             negative_share=float(args.max_negative_share),
         )
         exposure_budget_dict = exposure_est.to_dict()
+        if args.quota_schedule_mode == "gate_staged":
+            print("Exposure below assumes the initial quota and accumulation for the entire run.")
+            exposure_budget_dict["scenario"] = "fixed_initial_settings_reference"
+            exposure_budget_dict["candidate_quotas"] = list(QUOTAS)
+            exposure_budget_dict["max_batch_size"] = world_size * args.per_gpu_batch_size * (
+                args.quota_late_grad_accum or args.grad_accum_steps)
         print_and_log_training_schedule(
             schedule=training_schedule,
             total_optimizer_steps=total_optimizer_steps,
@@ -2029,12 +2113,10 @@ def main():
         only_encoder=args.only_encoder,
         expected_manifest=artifact_manifest if resolved_resume_mode in {"auto", "resume"} else None,
         resume_mode=resolved_resume_mode,
+        resume_payload=resume_checkpoint_state,
     )
     current_micro_step = current_step * args.grad_accum_steps
-    resume_checkpoint_state = None
-    last_checkpoint_path = os.path.join(args.save_path, 'last.bin')
-    if resolved_resume_mode in {"auto", "resume"} and os.path.isfile(last_checkpoint_path):
-        resume_checkpoint_state = load_checkpoint_cpu(last_checkpoint_path, weights_only=False)
+    if resume_checkpoint_state is not None:
         saved_micro_step = resume_checkpoint_state.get('global_micro_step')
         if saved_micro_step is not None:
             current_micro_step = int(saved_micro_step)
@@ -2157,6 +2239,7 @@ def main():
         eval_teacher_forced_diagnostics=bool(args.eval_teacher_forced_diagnostics),
         frozen_val_panel=frozen_val_panel,
         full_val_interval=args.full_val_interval,
+        curriculum=curriculum,
         lookup=pst2_lookup,
         log_encoder_grad_contributions=args.log_encoder_grad_contributions,
         grad_contrib_log_interval=args.grad_contrib_log_interval,

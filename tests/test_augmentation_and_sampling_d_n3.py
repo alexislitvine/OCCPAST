@@ -1675,6 +1675,23 @@ class TestD2JointSamplerAndExposureBudget(unittest.TestCase):
         self.assertNotIn(95, drawn_n3)
         self.assertNotIn(97, drawn_n3)
 
+    def test_staged_floor_per_rank_including_partial_microbatch(self):
+        corpus = [SamplerRecordMeta(index=i, lang="en", source_family=str(i),
+                                    distinct_code_count=1 + i % 2, source_dataset="src")
+                  for i in range(240)]
+        cfg = JointSamplerConfig.for_pst2_v2(batch_size=10, total_draws=81, drop_last=False, seed=7)
+        for rank in range(3):
+            sampler = JointStratifiedBatchSampler(corpus, config=cfg, num_replicas=3, rank=rank)
+            for stage, expected in enumerate((.90, .50, .20)):
+                sampler.set_quota_stage(stage)
+                batches = list(sampler.iter_rank_batches(epoch=4))
+                self.assertEqual([len(b) for b in batches], [10, 10, 7])
+                self.assertEqual(sum(i % 2 for i in batches[0]), int(10 * expected))
+                for batch in batches:
+                    self.assertGreaterEqual(sum(i % 2 for i in batch) / len(batch), expected)
+            sampler.set_quota_stage(None)
+            self.assertEqual(sampler.active_quota, .90)
+
     def test_binding_090_multi_occupation_quota_preflight_infeasibility_and_repeat_accounting(self) -> None:
         """Verify Req 3: pre-training infeasibility checks fail BEFORE training starts,
         realized draws >= 0.90 across DDP ranks + grad_accum + negatives + augmentation,

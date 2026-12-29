@@ -251,6 +251,7 @@ def load_states(
     scaler: Any = None,
     expected_manifest: ArtifactManifest | None = None,
     resume_mode: str = "auto",
+    resume_payload: Mapping[str, Any] | None = None,
     torch_module: Any = None,
     hub_loader: Callable[[str], Any] | None = None,
 ) -> int:
@@ -287,7 +288,7 @@ def load_states(
 
     if mode in {"auto", "resume"} and has_last:
         print(f"Model states exist at {save_dir}. Resuming from last.bin")
-        states = load_checkpoint_cpu(
+        states = resume_payload if resume_payload is not None else load_checkpoint_cpu(
             last_ckpt_path,
             weights_only=False,
             torch_module=torch_module,

@@ -75,7 +75,7 @@ ENTRY="${REPO_ROOT}/finetune.py"
 
 DEFAULT_ALLOWED_DATA_ROOT="/home/adl38/alexis/pst2-training-pipeline"
 DEFAULT_OUT_ROOT="/home/adl38/alexis/occpast_runs"
-DEFAULT_RUN_SUFFIX="pst2_v2_splinter"
+DEFAULT_RUN_SUFFIX="pst2_v2_splinter_gate_v1"
 DEFAULT_EXPECTED_LOOKUP_SHA256="83a66e9ca300c671f921ab2e3e94e5a3c440a2d654eb8c4126988dd1549cdc12"
 
 usage() {
@@ -117,11 +117,12 @@ Default GPU & training settings:
   NUM_WORKERS             : 4
   PREFETCH_FACTOR         : 4
   EVAL_INTERVAL           : 1000
-  FULL_VAL_INTERVAL       : 5000
+  FULL_VAL_INTERVAL       : 2000
   SAVE_INTERVAL           : 20000
   LEARNING_RATE           : 2e-5
   MIN_MULTI_TARGET_QUOTA  : 0.90
   AUGMENTATION_MODE       : clean_baseline
+  QUOTA_SCHEDULE_MODE     : gate_staged (90% -> 50% -> 20% after stable full evaluations)
   SAMPLER_PHASE           : multi_target_quota
 
 Examples:
@@ -244,7 +245,7 @@ MAX_STEPS="${MAX_STEPS:-40000}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 PREFETCH_FACTOR="${PREFETCH_FACTOR:-4}"
 EVAL_INTERVAL="${EVAL_INTERVAL:-1000}"
-FULL_VAL_INTERVAL="${FULL_VAL_INTERVAL:-5000}"
+FULL_VAL_INTERVAL="${FULL_VAL_INTERVAL:-2000}"
 SAVE_INTERVAL="${SAVE_INTERVAL:-20000}"
 LEARNING_RATE="${LEARNING_RATE:-2e-5}"
 SEQ2SEQ_WEIGHT="${SEQ2SEQ_WEIGHT:-0.1}"
@@ -256,6 +257,7 @@ AUG_SEED="${AUG_SEED:-42}"
 AUG_UNK_LANG_PROB="${AUG_UNK_LANG_PROB:-0.0}"
 
 # D2 + Req 3 joint pre-tokenization sampler (>=0.90 multi-occupation draw quota)
+QUOTA_SCHEDULE_MODE="${QUOTA_SCHEDULE_MODE:-gate_staged}"
 SAMPLER_PHASE="${SAMPLER_PHASE:-multi_target_quota}"
 SAMPLER_SEED="${SAMPLER_SEED:-42}"
 MIN_MULTI_TARGET_QUOTA="${MIN_MULTI_TARGET_QUOTA:-0.90}"
@@ -349,6 +351,7 @@ CMD_ARGS+=(
   --pin-memory
   --use-amp
   --sampler-mode joint_stratified
+  --quota-schedule-mode "$QUOTA_SCHEDULE_MODE"
   --sampler-phase "$SAMPLER_PHASE"
   --sampler-seed "$SAMPLER_SEED"
   --min-multi-target-quota "$MIN_MULTI_TARGET_QUOTA"
@@ -366,6 +369,12 @@ CMD_ARGS+=(
   --valid-pst2-decode-mode trie
 )
 
+if [[ "${QUOTA_CONTROL:-0}" == 1 ]]; then
+  CMD_ARGS+=(--quota-control)
+fi
+if [[ -n "${QUOTA_LATE_GRAD_ACCUM:-}" ]]; then
+  CMD_ARGS+=(--quota-late-grad-accum "$QUOTA_LATE_GRAD_ACCUM")
+fi
 if [[ -n "$ALLOWLIST_MANIFEST" ]]; then
   CMD_ARGS+=(--allowlist-manifest "$ALLOWLIST_MANIFEST")
 fi
@@ -553,6 +562,7 @@ echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES} NNODES=${NNODES} NPROC_PER_NO
 echo "SaveDir=${SAVE_DIR}"
 echo "DataRoot=${ALLOWED_DATA_ROOT}"
 echo "ExpectedLookupSHA256=${EXPECTED_LOOKUP_SHA256}"
+echo "QuotaSchedule=${QUOTA_SCHEDULE_MODE} FullValidationInterval=${FULL_VAL_INTERVAL}"
 echo "PerGpuBS=${PER_GPU_BS} GradAccum=${GRAD_ACCUM_STEPS} EffectiveBS=$((PER_GPU_BS * NPROC_PER_NODE * GRAD_ACCUM_STEPS)) MaxSteps=${MAX_STEPS}"
 echo "Rendezvous=${MASTER_ADDR}:${MASTER_PORT}"
 

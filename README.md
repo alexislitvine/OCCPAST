@@ -263,6 +263,21 @@ The PST2 redesign introduces an explicit, versioned `pst2_v2` profile while pres
 
 - Use the sanitized tracked template `slurm_finetune_pst2_v2.example.sbatch` for new PST2 v2 runs (the local `slurm_finetune_pst2.sbatch` is preserved unchanged for historical reference).
 - For direct non-Slurm execution on Splinter, use `./run_splinter_pst2_v2.sh` (forces `CUDA_VISIBLE_DEVICES=0,1,2` and 3 `torchrun` ranks via `.venv-training/bin/python -m torch.distributed.run`, defaults to `PER_GPU_BS=170`, `GRAD_ACCUM_STEPS=2` for effective batch 1020, and `SAVE_INTERVAL=20000`, reads from `/home/adl38/alexis/pst2-training-pipeline`, writes under `/home/adl38/alexis/occpast_runs`, and pins lookup SHA-256 `83a66e9ca300c671f921ab2e3e94e5a3c440a2d654eb8c4126988dd1549cdc12`). Supports `--preflight` (passes `--print-training-schedule-only`), `--dry-run`, `--run-suffix <name>`, `--help`, and default 3-GPU training launch. Matches `slurm_finetune_pst2_v2.example.sbatch` by omitting `--allowlist-manifest` by default (since `PST2_Code_Lookup.json` is intentionally marked excluded in `data_lineage_allowlist.json` as a derived compatibility lookup, while `--allowed-data-root` and `--expected-lookup-sha256` remain enforced; set `ALLOWLIST_MANIFEST` explicitly to opt in).
+
+### PST2 quota pilot on Splinter
+
+The direct launcher defaults to `gate_staged` and a separate `mixer-pst2_v2_splinter_gate_v1` output directory. The generic CLI and Slurm example default to `fixed`. Use the same release, worker count, world size and settings to resume a staged run. Use a new suffix for a fresh experiment.
+
+```bash
+./run_splinter_pst2_v2.sh --preflight --run-suffix pst2_gate_01
+./run_splinter_pst2_v2.sh --run-suffix pst2_gate_01
+```
+
+- The 256-row panel runs every 1,000 applied updates. A full validation replaces it every 2,000 updates. Only full passes can promote a checkpoint or change sampling. See the [thresholds and recovery plan](PST2_TRAINING_RECOVERY_PLAN.md).
+- Training starts at 90% multiple occupations and accumulation 2. After three qualifying passes and at least 6,000 updates in a stage, the next epoch can move to 50%, then 20%. The pilot pauses at 12,000 updates if the initial gate still fails, on two consecutive regressions after a change, or after 50 consecutive skipped optimizer updates. Inspect the failure before starting another branch.
+- Open `progress.html` in the run directory. `validation_history.json` holds the per-language results and `transitions.json` records the decision and effective steps. `last.bin` covers recovery, including interrupted full evaluations. The step-numbered snapshots remain at 20,000 and 40,000. `pre_transition.bin` is replaced at each change.
+- To compare from the first transition, preserve a copy of that snapshot before the next transition. In each fresh comparison directory copy it as `last.bin` alongside its matching manifest and any baseline metrics. With the same settings the pending change applies once. Set `QUOTA_CONTROL=1` on the control branch to hold 90% for two full evaluations, or `QUOTA_LATE_GRAD_ACCUM=4` on a separate treatment to trial accumulation 4 after a qualifying full pass at 50%. Keep the chosen flag on subsequent resumes. Use `QUOTA_SCHEDULE_MODE=fixed` with a new suffix for a full fixed-quota run.
+
 - Recommended `pst2_v2` flags: `--input-profile pst2_v2 --target-cols pst2_1 pst2_2 pst2_3 pst2_4 pst2_5 --block-size 9 --use-within-block-sep --all-codes-file <scheme.csv> --all-codes-col label --pst2-lookup <PST2_Code_Lookup.json> --expected-lookup-sha256 <sha256> --loss-objective canonical_pst2 --sampler-mode joint_stratified --augmentation-mode controlled_pilot --eval-free-decoding`.
 - Under `pst2_v2`, `--drop-bad-labels`, `--min-double-ratio >= 0.85`, `--augmentation-mode legacy`, and implicit column-0 scheme inference are rejected explicitly in favor of quarantine ledgers (`histocc/target_prep.py`), cache/artifact manifests (`histocc/artifact_manifest.py`), and atomic checkpoints (`last.bin`, `best_val.bin`, lightweight `inference_weights.bin` + `artifact_manifest.json`).
 
