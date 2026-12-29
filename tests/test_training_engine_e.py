@@ -2026,9 +2026,18 @@ class TestPackageETorchComponents(unittest.TestCase):
         from histocc.seq2seq_mixer_engine import evaluate
         from histocc.training_report import record_validation
 
+        class Rows(list):
+            formatter = construct_pst2_v2_formatter()
+            map_code_label = {"1,0,0,0,0,0,0,0,0": 0}
+
         class Model(nn.Module):
             def forward(self, input_ids, target, **kwargs):
-                return torch.zeros(*target.shape, 16), torch.ones(len(input_ids), 1)
+                # Partial teacher-forced block must never enter strict PST2 parsing.
+                digit = Rows.formatter.map_char_idx["1"]
+                logits = torch.zeros(*target.shape, digit + 1)
+                logits[:, :8, digit] = 1
+                logits[:, 8:, PAD_IDX] = 1
+                return logits, torch.ones(len(input_ids), 1)
 
         class Loss:
             def __call__(self, *args, **kwargs):
@@ -2050,6 +2059,7 @@ class TestPackageETorchComponents(unittest.TestCase):
                         gold_num_codes=1, targets_linear=torch.ones(1),
                         targets_seq2seq=torch.tensor([BOS_IDX] + [5] * 9 + [PAD_IDX] * 36 + [EOS_IDX]))
                    for i in range(11)]
+        dataset = Rows(dataset)
         model = Model()
         dist = torch.distributed
         distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
@@ -2071,6 +2081,7 @@ class TestPackageETorchComponents(unittest.TestCase):
                 self.assertEqual(report.metrics["overall"]["support"], size)
                 self.assertEqual(report.metrics["overall"]["exact_set_match_end_to_end"], 1., report.metrics["overall"])
                 self.assertEqual(result["lang_metrics"]["flat_support_en"], size)
+                self.assertEqual(result["flat_acc"], 100.)
                 record_validation(folder, step, 2 * step, report, result["lang_metrics"],
                                   "fixture", dict(grad_accum_steps=2), .001, None, .1, False)
             html = (Path(folder) / "progress.html").read_text(encoding="utf-8")

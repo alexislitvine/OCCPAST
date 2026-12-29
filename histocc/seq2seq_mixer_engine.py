@@ -2480,7 +2480,7 @@ def train_one_epoch(
                 if "flat_head_micro_f1" in extra_eval_metrics:
                     tqdm.write(
                         f"Flat-Head Logits F1 : {extra_eval_metrics['flat_head_micro_f1']*100:.2f}% "
-                        f"(exact: {extra_eval_metrics.get('flat_head_exact_match', 0.0)*100:.2f}%)"
+                        f"(exact: {extra_eval_metrics.get('flat_head_exact_set_acc', 0.0)*100:.2f}%)"
                     )
                 tqdm.write(f'Learning Rate       : {optimizer.param_groups[0]["lr"]:.2e}')
 
@@ -3376,8 +3376,11 @@ def evaluate(
                             else:
                                 gate_lang_confusion[lang]["tn"] += 1
 
-                # Legacy flat_acc (preserved for backward compatibility; real flat head is in flat_head_*)
-                if formatter is not None and map_code_label is not None:
+                # Teacher-forced argmax can contain PAD inside an unfinished code.
+                # Free-decoding runs already have the actual flat head counts.
+                if eval_free_decoding:
+                    legacy_flat_correct_sum = 100.0 * flat_head_acc.exact_matches
+                elif formatter is not None and map_code_label is not None:
                     use_within_block_sep = bool(getattr(formatter, 'within_block_sep', None))
                     pred_with_bos = torch.cat(
                         [
@@ -3467,7 +3470,8 @@ def evaluate(
                     cur_loss = loss_total_sum / max(1, loss_denom)
                     cur_seq = seq_correct_sum / max(1, acc_denom)
                     cur_tok = token_correct_sum / max(1, acc_denom)
-                    cur_flat = legacy_flat_correct_sum / max(1, acc_denom)
+                    flat_denom = flat_head_acc.total_valid if eval_free_decoding else acc_denom
+                    cur_flat = legacy_flat_correct_sum / max(1, flat_denom)
                     tqdm.write(f'  Eval Batch {batch_idx + 1}/{len(data_loader)} | '
                                f'Seq Acc: {cur_seq:.2f}% | '
                                f'Token Acc: {cur_tok:.2f}% | '
@@ -3623,7 +3627,8 @@ def evaluate(
     eval_loss_seq2seq_avg = loss_seq2seq_sum / max(1, loss_denom)
     eval_seq_acc_avg = seq_correct_sum / max(1, acc_denom)
     eval_token_acc_avg = token_correct_sum / max(1, acc_denom)
-    eval_flat_acc_avg = legacy_flat_correct_sum / max(1, acc_denom)
+    eval_flat_acc_avg = (100.0 * flat_head_acc.exact_matches / max(1, flat_head_acc.total_valid)
+                         if eval_free_decoding else legacy_flat_correct_sum / max(1, acc_denom))
 
     precision = gating_tp / (gating_tp + gating_fp) if (gating_tp + gating_fp) else 0.0
     recall = gating_tp / (gating_tp + gating_fn) if (gating_tp + gating_fn) else 0.0
@@ -3675,7 +3680,7 @@ def evaluate(
         flat_summary = flat_head_acc.compute()
         for k, v in flat_summary.items():
             if isinstance(v, (int, float)):
-                extra_metrics[f"flat_head_{k}"] = v
+                extra_metrics[k] = v
         if eval_teacher_forced_diagnostics:
             tf_summary = tf_diag_acc.compute()
             for k, v in tf_summary.items():
