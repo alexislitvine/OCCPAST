@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Direct 2-GPU torchrun launcher for OCCPAST PST2 v2 fine-tuning on Splinter
+# Direct 3-GPU torchrun launcher for OCCPAST PST2 v2 fine-tuning on Splinter
 # =============================================================================
 #
 # Runs finetune.py directly via torchrun (python -m torch.distributed.run) on
 # Splinter without Slurm (sbatch/sinfo are absent).
 #
 # Enforced hardware pinning:
-#   - Physical GPUs : CUDA_VISIBLE_DEVICES=0,1 (overrides any ambient setting)
-#   - Distributed   : 1 node, 2 ranks (NNODES=1, NPROC_PER_NODE=2)
+#   - Physical GPUs : CUDA_VISIBLE_DEVICES=0,1,2 (overrides any ambient setting)
+#   - Distributed   : 1 node, 3 ranks (NNODES=1, NPROC_PER_NODE=3)
 #   - Stray Slurm distributed env vars are unset before launch.
 #
 # Modes:
-#   (default)       Launch 2-rank DDP PST2 v2 training.
+#   (default)       Launch 3-rank DDP PST2 v2 training.
 #   --preflight     Append --print-training-schedule-only so finetune.py runs
 #                   provenance, lookup digest, scheme, cache, sampler
 #                   feasibility (sampler_audit_preflight.json), schedule
@@ -82,8 +82,8 @@ usage() {
   cat <<EOF
 Usage: ${SCRIPT_NAME} [OPTIONS] [-- EXTRA_FINETUNE_ARGS...]
 
-Direct 2-GPU torchrun launcher for OCCPAST PST2 v2 fine-tuning on Splinter.
-Always pins CUDA_VISIBLE_DEVICES=0,1 and launches 2 ranks (1 node, no Slurm).
+Direct 3-GPU torchrun launcher for OCCPAST PST2 v2 fine-tuning on Splinter.
+Always pins CUDA_VISIBLE_DEVICES=0,1,2 and launches 3 ranks (1 node, no Slurm).
 
 Options:
   --preflight        Schedule-only preflight check (passes --print-training-schedule-only
@@ -109,10 +109,10 @@ Default paths & pins:
   SAVE_DIR                : \${OUT_ROOT}/mixer-\${RUN_SUFFIX}
 
 Default GPU & training settings:
-  CUDA_VISIBLE_DEVICES    : 0,1 (forced)
-  NPROC_PER_NODE          : 2 (forced, NNODES=1)
-  PER_GPU_BS              : 128  (effective batch = 128 * 2 * 4 = 1024)
-  GRAD_ACCUM_STEPS        : 4
+  CUDA_VISIBLE_DEVICES    : 0,1,2 (forced)
+  NPROC_PER_NODE          : 3 (forced, NNODES=1)
+  PER_GPU_BS              : 170  (effective batch = 170 * 3 * 2 = 1020; preserves ~1024 target across 3 ranks)
+  GRAD_ACCUM_STEPS        : 2
   MAX_STEPS               : 40000
   NUM_WORKERS             : 4
   PREFETCH_FACTOR         : 4
@@ -188,14 +188,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 # -----------------------------------------------------------------------------
-# 2. Strict GPU pinning (physical GPUs 0 and 1, 2 ranks) & env sanitization
+# 2. Strict GPU pinning (physical GPUs 0, 1, and 2; 3 ranks) & env sanitization
 # -----------------------------------------------------------------------------
-if [[ -n "${CUDA_VISIBLE_DEVICES+x}" && "$CUDA_VISIBLE_DEVICES" != "0,1" ]]; then
-  echo "NOTE: Overriding ambient CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}' with '0,1'." >&2
+if [[ -n "${CUDA_VISIBLE_DEVICES+x}" && "$CUDA_VISIBLE_DEVICES" != "0,1,2" ]]; then
+  echo "NOTE: Overriding ambient CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}' with '0,1,2'." >&2
 fi
-export CUDA_VISIBLE_DEVICES="0,1"
+export CUDA_VISIBLE_DEVICES="0,1,2"
 readonly NNODES=1
-readonly NPROC_PER_NODE=2
+readonly NPROC_PER_NODE=3
 
 # Clear stray Slurm distributed variables so configure_slurm_env() never clashes with torchrun.
 unset SLURM_PROCID SLURM_LOCALID SLURM_NTASKS SLURM_NODELIST SLURM_JOB_NUM_NODES || true
@@ -236,8 +236,10 @@ RESUME_MODE="${RESUME_MODE:-auto}"
 # -----------------------------------------------------------------------------
 # 4. Training budget, DataLoader, D1/D2/E/N3/N4 feature flags
 # -----------------------------------------------------------------------------
-PER_GPU_BS="${PER_GPU_BS:-128}"
-GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-4}"
+# Default 170 * 3 ranks * 2 grad_accum = 1020 effective batch (preserves the ~1024 target
+# schedule across 3 GPUs while hitting exact 0.90 multi-target quota: 153/170 per rank).
+PER_GPU_BS="${PER_GPU_BS:-170}"
+GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-2}"
 MAX_STEPS="${MAX_STEPS:-40000}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 PREFETCH_FACTOR="${PREFETCH_FACTOR:-4}"
