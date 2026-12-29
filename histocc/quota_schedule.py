@@ -93,7 +93,7 @@ class Curriculum:
             obj.next_eval = obj.last_full + int(config["eval_interval"])
             obj.transitions.append(dict(action="reviewed_resume", decision_step=resume_step,
                                         after_step=resume_step, from_stage=old_stage,
-                                        quota=self.quota))
+                                        quota=obj.quota))
         if obj.config != config:
             raise ValueError("Incompatible staged checkpoint, schedule or thresholds")
         return obj
