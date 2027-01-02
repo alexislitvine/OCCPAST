@@ -411,6 +411,8 @@ def parse_args(argv: list[str] | None = None):
     )
     parser.add_argument('--quota-schedule-mode', choices=['fixed', 'gate_staged'], default='fixed',
                         help='Use full free-decoding validation to move from 90%% to 50%% to 20%%.')
+    parser.add_argument('--allow-lower-quota-comparison', action='store_true',
+                        help='Explicitly allow an enforced fixed PST2 v2 quota below 0.90 for a matched quota comparison run.')
     parser.add_argument('--quota-control', action='store_true',
                         help='Hold the first transition snapshot at 90%% for two full evaluations.')
     parser.add_argument('--quota-resume-paused', action='store_true',
@@ -419,12 +421,24 @@ def parse_args(argv: list[str] | None = None):
                         help='Keep the selected quota fixed for a matched continuation control.')
     parser.add_argument('--quota-resume-stage', type=int, choices=[0, 1, 2], default=None,
                         help='Quota stage for an explicitly reviewed paused-checkpoint continuation.')
+    parser.add_argument('--scheme-names', action='store_true',
+                        help='Include guarded dictionary examples in 5%% of singleton draws.')
+    parser.add_argument('--localized-scheme', help='Pinned multilingual scheme_names/names.csv')
+    parser.add_argument('--rare-title-pool', help='Pinned experiment C JSON, PST2 only')
+    parser.add_argument('--coverage-round', action='store_true',
+                        help='Use a 30%% final quota and 85.5%% later F1 floor with independent accumulation.')
+    parser.add_argument('--frequency-weighting', action='store_true',
+                        help='Boost rows with rare training codes within existing quota strata.')
+    parser.add_argument('--quota-initial-min-f1', type=float, default=None,
+                        help='Override detection F1 only for the initial 90 percent quota.')
     parser.add_argument('--quota-initial-cap', type=int, default=12000,
                         help='Maximum applied updates at stage 0 before a gate pause.')
     parser.add_argument('--quota-late-grad-accum', type=int, default=None,
                         help='Optional accumulation after a successful full pass in the 50%% stage.')
     parser.add_argument('--sampler-phase', type=str, choices=[PHASE_NATURAL, PHASE_GENTLE_BOOST, PHASE_MULTI_TARGET_QUOTA, PHASE_FINAL_NATURAL], default=None, help='Initial JointStratifiedBatchSampler phase (pst2_v2 defaults to multi_target_quota).')
     parser.add_argument('--sampler-seed', type=int, default=42, help='Deterministic seed for JointStratifiedBatchSampler.')
+    parser.add_argument('--model-init-seed', type=int, default=42,
+                        help='Seed model-head initialization and per-rank training RNG for matched experiments.')
     parser.add_argument('--min-multi-target-quota', type=float, default=None, help='Minimum training draw quota for examples with >=2 distinct PST2 targets (Req 2; defaults to 0.90 under pst2_v2, rejects < 0.90 when enforced).')
     parser.add_argument('--enforce-min-multi-target-quota', action=argparse.BooleanOptionalAction, default=None, help='Fail fast if any global optimizer batch/phase/rank drops below --min-multi-target-quota (default True under pst2_v2).')
     parser.add_argument('--sampler-multi-code-boost', type=float, default=1.0, help='Boost factor for multi-code records inside non-quota strata.')
@@ -481,6 +495,8 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument('--learning-rate', type=float, default=2e-05)
     parser.add_argument('--seq2seq-weight', type=float, default=0.1)
     parser.add_argument('--warmup-pct', type=float, default=0.05, help='Warmup steps as percentage of total steps (default: 0.05 = 5%%)')
+    parser.add_argument('--decoder-dropout', type=float, default=0.0,
+                        help='Dropout in the sequence decoder only, in [0, 1).')
     parser.add_argument('--use-gold-num-codes-loss', action='store_true', default=False, help='Pass gold_num_codes into the seq2seq loss during training.')
     parser.add_argument('--coverage-penalty-weight', type=float, default=0.0, help='Extra penalty (feature flag) for PAD at required block starts when gold_num_codes>=2.')
     parser.add_argument('--enforce-double-coverage', action='store_true', default=False, help='Penalize PAD at block2 start for gold doubles (uses decoder logits).')
@@ -566,6 +582,8 @@ def parse_args(argv: list[str] | None = None):
     if args.max_steps is not None and args.max_steps <= 0:
         raise ValueError('--max-steps must be a positive integer')
 
+    if not 0 <= args.decoder_dropout < 1:
+        raise ValueError('--decoder-dropout must be in [0, 1)')
     if args.late_phase_batch_steps is not None:
         print('Warning: --late-phase-batch-steps is deprecated; use --late-phase-steps.')
         if args.late_phase_steps is not None:
@@ -646,10 +664,24 @@ def parse_args(argv: list[str] | None = None):
                 if min_double_supplied
                 else MIN_MULTI_TARGET_DRAW_QUOTA
             )
-        if args.enforce_min_multi_target_quota and args.min_multi_target_quota < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+        if args.allow_lower_quota_comparison and args.quota_schedule_mode != 'fixed':
+            raise MultiTargetQuotaError(
+                '--allow-lower-quota-comparison is only valid with --quota-schedule-mode fixed.',
+                audit={'reason': 'lower_quota_comparison_requires_fixed_schedule'},
+            )
+        if (args.allow_lower_quota_comparison and
+                args.min_multi_target_quota >= MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12):
+            raise MultiTargetQuotaError(
+                '--allow-lower-quota-comparison is only for an explicitly lower fixed quota.',
+                audit={'reason': 'lower_quota_comparison_not_lower'},
+            )
+        if (args.enforce_min_multi_target_quota and
+                args.min_multi_target_quota < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12 and
+                not args.allow_lower_quota_comparison):
             raise MultiTargetQuotaError(
                 f'--min-multi-target-quota ({args.min_multi_target_quota:.4f}) is below the '
-                f'binding Req 2 minimum ({MIN_MULTI_TARGET_DRAW_QUOTA:.2f}) under --input-profile pst2_v2.',
+                f'default PST2 v2 floor ({MIN_MULTI_TARGET_DRAW_QUOTA:.2f}); pass '
+                '--allow-lower-quota-comparison only for a matched fixed-quota experiment.',
                 audit={
                     'reason': 'cli_quota_below_minimum',
                     'requested_quota': float(args.min_multi_target_quota),
@@ -717,6 +749,24 @@ def parse_args(argv: list[str] | None = None):
         if args.require_measured_baseline is None:
             args.require_measured_baseline = False
 
+    coverage_round = getattr(args, "coverage_round", False)
+    if getattr(args, "localized_scheme", None) and not args.scheme_names:
+        raise ValueError("--localized-scheme requires --scheme-names")
+    if getattr(args, "rare_title_pool", None) and not (
+        args.localized_scheme and args.frequency_weighting and coverage_round
+        and args.sampler_mode == "joint_stratified" and args.input_profile == "pst2_v2"
+    ):
+        raise ValueError("Experiment C requires the weighted PST2 v2 localized joint sampler")
+    if getattr(args,"scheme_names",False) and (not coverage_round or args.sampler_max_repeats_per_family is not None):
+        raise ValueError("Scheme titles require the coverage round without a separate family cap")
+    if coverage_round and (args.quota_schedule_mode != "gate_staged" or args.quota_late_grad_accum
+                           or args.quota_control):
+        raise ValueError("Coverage round requires gate_staged with independent accumulation")
+    if getattr(args, "frequency_weighting", False) and not coverage_round:
+        raise ValueError("Frequency weighting requires --coverage-round")
+    if getattr(args, "quota_initial_min_f1", None) is not None and (
+            args.quota_schedule_mode != "gate_staged" or not 0 < args.quota_initial_min_f1 <= 1):
+        raise ValueError("Initial detection F1 requires gate_staged and a value in (0, 1]")
     if args.quota_schedule_mode == "gate_staged":
         if (not is_pst2_v2 or not args.eval_free_decoding or
                 args.sampler_phase != PHASE_MULTI_TARGET_QUOTA or args.min_multi_target_quota != .90):
@@ -725,8 +775,9 @@ def parse_args(argv: list[str] | None = None):
                 or args.full_val_interval % args.eval_interval or 12000 % args.full_val_interval
                 or args.full_val_interval > 4000):
             raise ValueError("Full validation must be a multiple of eval interval and divide 12000 with >=3 passes")
-        if (args.sampler_final_natural_start_step is not None or args.late_phase_steps is not None
-                or args.late_phase_start_step is not None or args.late_phase_grad_accum_steps is not None
+        if (args.sampler_final_natural_start_step is not None or
+                (not coverage_round and (args.late_phase_steps is not None or args.late_phase_grad_accum_steps is not None))
+                or args.late_phase_start_step is not None
                 or args.late_phase_batch_sizes is not None or args.late_phase_lr_mults is not None
                 or args.late_grad_accum != 1 or args.late_lr_mult != 1 or args.late_warmup_steps):
             raise ValueError("gate_staged owns phase changes. Remove legacy phase controls.")
@@ -1102,6 +1153,7 @@ def setup_datasets(
         descriptions_text_col: str = None,
         descriptions_lang_col: str = None,
         *,
+        scheme_names: bool = False,
         input_profile: str | None = None,
         enable_word_insertion: bool = False,
         controlled_augmenter: ControlledAugmenter | None = None,
@@ -1123,7 +1175,7 @@ def setup_datasets(
             )
     if input_profile == PST2_V2_PROFILE:
         train_store = TypedOccupationStore.from_csv(
-            os.path.join(save_path, 'data_train.csv'),
+            os.path.join(save_path, 'data_train_names.csv' if scheme_names else 'data_train.csv'),
             formatter=formatter,
             map_code_label=map_code_label,
             target_cols=target_cols,
@@ -1134,7 +1186,7 @@ def setup_datasets(
             negative_records=negative_records,
         )
         val_store = TypedOccupationStore.from_csv(
-            os.path.join(save_path, 'data_val.csv'),
+            os.path.join(save_path, 'data_val_non_scheme.csv' if scheme_names else 'data_val.csv'),
             formatter=formatter,
             map_code_label=map_code_label,
             target_cols=target_cols,
@@ -1497,6 +1549,8 @@ def main():
         ('dataset', args.dataset),
         ('scheme_csv', args.all_codes_file),
         ('pst2_lookup', args.pst2_lookup),
+        ('localized_scheme', args.localized_scheme),
+        ('rare_title_pool', args.rare_title_pool),
         ('descriptions_file', args.descriptions_file),
         ('negative_pool_dir', args.negative_pool_dir),
         ('negative_pool_file', args.archived_negatives_csv),
@@ -1643,6 +1697,17 @@ def main():
             language_col="lang",
         )
 
+    if args.scheme_names:
+        from histocc.scheme_names import prepare_name_training
+        if is_main_process():
+            prepare_name_training(args.save_path,pst2_lookup,cache_known_titles,cache_heldout_keys,
+                                  map_code_label, localized=args.localized_scheme,
+                                  rare_pool=args.rare_title_pool, dataset=args.dataset)
+        if distributed:
+            dist.barrier()
+        cache_heldout_keys, cache_known_titles = load_augmentation_guard_maps_from_cache(
+            args.save_path, target_cols=args.target_cols, train_filename="data_train_names.csv")
+
     # Optional N3 multilingual negative pool loading (strictly opt-in; excludes non-train splits)
     negative_controller: NegativeExposureController | None = None
     negative_records_for_train: list[Any] | None = None
@@ -1695,6 +1760,7 @@ def main():
 
     # Load datasets
     dataset_train, dataset_val = setup_datasets(
+        scheme_names=args.scheme_names,
         target_cols=args.target_cols,
         save_path=args.save_path,
         formatter=formatter,
@@ -1720,6 +1786,13 @@ def main():
         allowlist_manifest=args.allowlist_manifest,
     )
     dataset_train.debug_double_audit = args.debug_double_audit
+    if is_pst2_v2 and is_main_process():
+        if dataset_train.map_code_label != dataset_val.map_code_label:
+            raise ValueError("PST2 train and validation label indices differ")
+        dataset_train.store.audit_targets(formatter, "train")
+        dataset_val.store.audit_targets(formatter, "validation")
+    if is_pst2_v2 and distributed:
+        torch.distributed.barrier()
 
     # Build DataLoader kwargs honoring CLI flags and omitting worker-only params when num_workers == 0
     dataloader_kwargs = {
@@ -1746,6 +1819,10 @@ def main():
     # Configure training & validation samplers (D2 JointStratifiedBatchSampler + Req 2 >=0.90 quota)
     if args.sampler_mode == 'joint_stratified':
         sampler_cfg = JointSamplerConfig(
+            rare_titles=bool(args.rare_title_pool),
+            scheme_names=args.scheme_names,
+            coverage_round=args.coverage_round,
+            frequency_weighting=args.frequency_weighting,
             batch_size=args.per_gpu_batch_size,
             grad_accum_steps=args.grad_accum_steps,
             seed=args.sampler_seed,
@@ -1756,6 +1833,7 @@ def main():
             final_natural_start_step=args.sampler_final_natural_start_step,
             min_multi_code_share=float(args.min_multi_target_quota),
             enforce_min_multi_target_quota=bool(args.enforce_min_multi_target_quota),
+            allow_lower_quota_comparison=bool(args.allow_lower_quota_comparison),
             multi_code_boost=args.sampler_multi_code_boost,
             max_multi_code_share=args.sampler_max_multi_code_share,
             lang_smoothing_alpha=args.sampler_lang_smoothing_alpha,
@@ -1896,6 +1974,23 @@ def main():
                   "sampler_max_multi_code_share", "aug_unk_lang_prob", "valid_pst2_decode_mode",
                   "disallow_zero_at_block_start", "constrain_to_valid_pst2", "num_workers")
         settings = {name: getattr(args, name) for name in fields}
+        if args.scheme_names:
+            settings["scheme_names"] = "lookup_v1_singleton_5pct"
+            if args.localized_scheme:
+                from histocc.scheme_names import LOCALIZED_SHA
+                settings["scheme_names"] = "localized_5pct_" + LOCALIZED_SHA
+            if args.rare_title_pool:
+                from histocc.scheme_names import EXPERIMENT_C_SHA
+                settings["rare_titles"] = "c_max5pct_once_" + EXPERIMENT_C_SHA
+        if args.coverage_round:
+            settings.update(coverage_round=True, later_min_f1=.855,
+                            frequency_weighting=args.frequency_weighting,
+                            accumulation_schedule=[(p["start_step"], p["grad_accum_steps"])
+                                                   for p in training_schedule])
+        if args.quota_initial_min_f1 is not None:
+            settings["initial_min_f1"] = args.quota_initial_min_f1
+        if args.decoder_dropout:
+            settings["decoder_dropout"] = args.decoder_dropout
         settings.update(world_size=world_size, total_steps=total_optimizer_steps,
                         late_accum=args.quota_late_grad_accum, split=split_fingerprint,
                         control=args.quota_control, resume_paused=args.quota_resume_paused,
@@ -1937,8 +2032,7 @@ def main():
             )
 
         if args.quota_schedule_mode == "gate_staged":
-            from histocc.quota_schedule import QUOTAS
-            for stage, quota in enumerate(QUOTAS[1:], 1):
+            for stage, quota in enumerate(curriculum.quotas[1:], 1):
                 train_sampler.set_quota_stage(stage)
                 audit = train_sampler.validate_pre_training_feasibility(
                     training_schedule=training_schedule + [{"grad_accum_steps": args.quota_late_grad_accum
@@ -1979,11 +2073,11 @@ def main():
         )
         exposure_budget_dict = exposure_est.to_dict()
         if args.quota_schedule_mode == "gate_staged":
-            print("Exposure below assumes the initial quota and accumulation for the entire run.")
-            exposure_budget_dict["scenario"] = "fixed_initial_settings_reference"
-            exposure_budget_dict["candidate_quotas"] = list(QUOTAS)
+            print("Exposure estimate assumes the initial quota throughout, with scheduled accumulation.")
+            exposure_budget_dict["scenario"] = "fixed_initial_quota_reference"
+            exposure_budget_dict["candidate_quotas"] = list(curriculum.quotas)
             exposure_budget_dict["max_batch_size"] = world_size * args.per_gpu_batch_size * (
-                args.quota_late_grad_accum or args.grad_accum_steps)
+                args.quota_late_grad_accum or max(p["grad_accum_steps"] for p in training_schedule))
         print_and_log_training_schedule(
             schedule=training_schedule,
             total_optimizer_steps=total_optimizer_steps,
@@ -2036,10 +2130,14 @@ def main():
 
     # Setup model, optimizer, scheduler (all E4/N4/E2 additions strictly opt-in, default False!)
     slot_capacity = int(getattr(formatter, 'slot_capacity', formatter.max_num_codes))
+    torch.manual_seed(int(args.model_init_seed))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(args.model_init_seed))
     model = Seq2SeqMixerOccCANINE(
         model_domain='Multilingual_CANINE',
         num_classes=formatter.num_classes,
         num_classes_flat=num_classes_flat,
+        decoder_dropout=args.decoder_dropout,
         use_encoder_padding_mask=args.use_encoder_padding_mask,
         enable_abstention_head=args.enable_abstention_head,
         enable_count_head=args.enable_count_head,
@@ -2049,6 +2147,13 @@ def main():
     # Wrap model with DDP if distributed
     if distributed:
         model = DDP(model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=False)
+
+    # Both quota branches must start from the same random head weights while retaining
+    # independent, reproducible dropout streams on each DDP rank.
+    rank_seed = int(args.model_init_seed) + int(os.environ.get('RANK', '0')) + 1
+    torch.manual_seed(rank_seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(rank_seed)
 
     if args.freeze_encoder:
         model_to_freeze = model.module if distributed else model
@@ -2100,12 +2205,19 @@ def main():
             enforce_double_coverage_weight=args.enforce_double_coverage_weight,
             enforce_no_pad_inside_block_weight=args.enforce_no_pad_inside_block_weight,
         )
-        loss_fn_linear = torch.nn.BCEWithLogitsLoss()
-        loss_fn = LossMixer(
-            loss_fn_seq2seq=loss_fn_seq2seq,
-            loss_fn_linear=loss_fn_linear,
-            seq2seq_weight=args.seq2seq_weight,
-        ).to(device)
+        if is_pst2_v2:
+            loss_fn = PST2MixerLoss(
+                loss_fn_seq2seq=loss_fn_seq2seq, seq2seq_weight=args.seq2seq_weight,
+                count_loss_weight=args.count_loss_weight if args.enable_count_head else 0.0,
+                abstention_loss_weight=args.abstention_loss_weight if args.enable_abstention_head else 0.0,
+                nb_blocks=slot_capacity, block_size=formatter.block_size, pad_idx=PAD_IDX,
+            ).to(device)
+        else:
+            loss_fn = LossMixer(
+                loss_fn_seq2seq=loss_fn_seq2seq,
+                loss_fn_linear=torch.nn.BCEWithLogitsLoss(),
+                seq2seq_weight=args.seq2seq_weight,
+            ).to(device)
 
     # Load states directly via histocc.utils.io.load_states (CPU-first, manifest-checked)
     if is_pst2_v2:

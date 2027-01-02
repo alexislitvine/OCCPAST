@@ -321,6 +321,7 @@ class Seq2SeqMixerOccCANINE(Seq2SeqOccCANINE):
             count_num_classes: int | None = None,
             slot_capacity: int | None = None,
             encoder: Any | None = None,
+            decoder_dropout: float | None = None,
     ):
         from .input_profiles import HARD_MAX_PREDICTED_CODES
 
@@ -337,7 +338,7 @@ class Seq2SeqMixerOccCANINE(Seq2SeqOccCANINE):
         super().__init__(
             model_domain=model_domain,
             num_classes=num_classes,
-            dropout_rate=dropout_rate,
+            dropout_rate=dropout_rate if decoder_dropout is None else decoder_dropout,
             decoder_dim_feedforward=decoder_dim_feedforward,
             use_encoder_padding_mask=use_encoder_padding_mask,
             encoder=encoder,
@@ -349,7 +350,7 @@ class Seq2SeqMixerOccCANINE(Seq2SeqOccCANINE):
             hidden_size,
             num_classes_flat,
         )
-        self.linear_decoder_drop = nn.Dropout(p=self.dropout_rate)
+        self.linear_decoder_drop = nn.Dropout(p=dropout_rate or 0.0)
 
         self.slot_capacity: int | None = None if slot_capacity is None else int(slot_capacity)
         self.enable_abstention_head: bool = bool(enable_abstention_head)

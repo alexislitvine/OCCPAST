@@ -364,11 +364,16 @@ class PST2MixerLoss(_ModuleBase):
                 return_components=True,
             )
         else:
-            loss_seq2seq = self.loss_fn_seq2seq(
-                out_seq2seq,
-                target_seq2seq,
-                gold_num_codes=gold_num_codes,
-            )
+            # The historical objective has no occupational mask argument.
+            # Exclude routed rows before its padding and gate reductions.
+            keep = eff_occ_mask if eff_occ_mask is not None else slice(None)
+            if eff_occ_mask is not None and not eff_occ_mask.any():
+                loss_seq2seq = out_seq2seq.sum() * 0.0
+            else:
+                loss_seq2seq = self.loss_fn_seq2seq(
+                    out_seq2seq[keep], target_seq2seq[keep],
+                    gold_num_codes=gold_num_codes[keep] if gold_num_codes is not None else None,
+                )
             seq_comps = {}
 
         # 2. Masked flat multi-label BCE

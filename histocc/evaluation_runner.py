@@ -30,6 +30,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
+import heapq
 import inspect
 import json
 import math
@@ -270,6 +271,10 @@ class FlatHeadMetricAccumulator:
         self.hamming_correct: int = 0
         self.hamming_total: int = 0
         self.pred_count_sum: int = 0
+        self.top1_hits = 0
+        self.top5_hits = 0
+        self.empty_predictions = 0
+        self.peak_sum = 0.0
         self.true_count_sum: int = 0
         self.bce_loss_sum: float = 0.0
         self.bce_loss_denom: int = 0
@@ -360,6 +365,13 @@ class FlatHeadMetricAccumulator:
             if row_exact:
                 self.exact_matches += 1
             self.pred_count_sum += pred_cnt
+            # Ranking remains informative even before logits cross the cutoff.
+            top = heapq.nlargest(5, range(num_classes), key=l_row.__getitem__)
+            if top:
+                self.top1_hits += int(t_row[top[0]])
+                self.top5_hits += sum(int(t_row[j]) for j in top)
+                self.peak_sum += _sigmoid(l_row[top[0]])
+            self.empty_predictions += int(pred_cnt == 0)
             self.true_count_sum += true_cnt
             self.bce_loss_sum += row_bce / max(1, num_classes)
             self.bce_loss_denom += 1
@@ -390,6 +402,10 @@ class FlatHeadMetricAccumulator:
             "hamming_correct": self.hamming_correct,
             "hamming_total": self.hamming_total,
             "pred_count_sum": self.pred_count_sum,
+            "top1_hits": self.top1_hits,
+            "top5_hits": self.top5_hits,
+            "empty_predictions": self.empty_predictions,
+            "peak_sum": self.peak_sum,
             "true_count_sum": self.true_count_sum,
             "bce_loss_sum": self.bce_loss_sum,
             "bce_loss_denom": self.bce_loss_denom,
@@ -413,6 +429,10 @@ class FlatHeadMetricAccumulator:
         acc.hamming_correct = int(state.get("hamming_correct", 0))
         acc.hamming_total = int(state.get("hamming_total", 0))
         acc.pred_count_sum = int(state.get("pred_count_sum", 0))
+        acc.top1_hits = int(state.get("top1_hits", 0))
+        acc.top5_hits = int(state.get("top5_hits", 0))
+        acc.empty_predictions = int(state.get("empty_predictions", 0))
+        acc.peak_sum = float(state.get("peak_sum", 0))
         acc.true_count_sum = int(state.get("true_count_sum", 0))
         acc.bce_loss_sum = float(state.get("bce_loss_sum", 0.0))
         acc.bce_loss_denom = int(state.get("bce_loss_denom", 0))
@@ -441,6 +461,10 @@ class FlatHeadMetricAccumulator:
         self.hamming_correct += o.hamming_correct
         self.hamming_total += o.hamming_total
         self.pred_count_sum += o.pred_count_sum
+        self.top1_hits += o.top1_hits
+        self.top5_hits += o.top5_hits
+        self.empty_predictions += o.empty_predictions
+        self.peak_sum += o.peak_sum
         self.true_count_sum += o.true_count_sum
         self.bce_loss_sum += o.bce_loss_sum
         self.bce_loss_denom += o.bce_loss_denom
@@ -514,6 +538,10 @@ class FlatHeadMetricAccumulator:
             "flat_head_hamming_accuracy": _safe_div(self.hamming_correct, self.hamming_total),
             "flat_head_bce_loss": _safe_div(self.bce_loss_sum, self.bce_loss_denom),
             "flat_head_mean_predicted_count": _safe_div(self.pred_count_sum, self.total_valid),
+            "flat_head_top1_hit_rate": _safe_div(self.top1_hits, self.total_valid),
+            "flat_head_recall_at_5": _safe_div(self.top5_hits, self.true_count_sum),
+            "flat_head_empty_rate": _safe_div(self.empty_predictions, self.total_valid),
+            "flat_head_mean_max_probability": _safe_div(self.peak_sum, self.total_valid),
             "flat_head_mean_true_count": _safe_div(self.true_count_sum, self.total_valid),
             "flat_head_counts": {
                 "exact_matches": self.exact_matches,

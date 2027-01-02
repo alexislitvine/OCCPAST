@@ -40,7 +40,9 @@ def _chart(series, transitions):
         svg.append(f'<text x="{x(step)}" y="212" text-anchor="middle">{step:,}</text>')
     for event in transitions:
         for field, dash in (("decision_step", "4 3"), ("effective_step", "none")):
-            step = event[field]
+            step = event.get(field)
+            if step is None:
+                continue
             if start <= step <= end:
                 svg.append(f'<path d="M{x(step)} 10V190" stroke="#925c30" stroke-dasharray="{dash}">'
                            f'<title>{field} {step:,}</title></path>')
@@ -82,10 +84,10 @@ def _render(run, records):
             g = item["gate"]
             rows.append([f'{item["step"]:,}', _pct(item["quota"]), item["accumulation"],
                          _pct(item.get("stage_share")), _pct(item.get("flat")),
-                         _pct(item["sequence"]), _pct(g["f1"]), _pct(g["double_recall"]),
+                         _pct(item["sequence"]), _pct(item.get("language_macro")), _pct(g["f1"]), _pct(g["double_recall"]),
                          _pct(g["code_recall"]), _pct(g["pair_exact"]), _pct(g["false_multiple"]),
                          escape(item["decision"])])
-        sections.append(_table(["Step", "Quota", "Accum.", "Actual", "Flat", "Sequence", "Gate F1", "Pairs detected",
+        sections.append(_table(["Step", "Quota", "Accum.", "Actual", "Flat", "Sequence", "Language mean (50+)", "Gate F1", "Pairs detected",
                                 "Code recall", "Pair exact", "False extra", "Action"], rows))
     transitions = "".join(
         f'<li>{event["action"]} decided at {event["decision_step"]:,}, applied after '
@@ -135,6 +137,10 @@ def record_validation(save_dir, step, micro, report, lang_metrics, split, schedu
                sequence=overall["exact_set_match_end_to_end"], single_exact=overall["single_target_exact_set_accuracy"],
                learning_rate=lr, accumulation=schedule.get("grad_accum_steps"),
                quota=None, decision="Fixed", reasons=[], transitions=[])
+    supported = [v["sequence"] for v in languages.values()
+                 if v["support"] >= 50 and v["sequence"] is not None]
+    row.update(language_macro=sum(supported)/len(supported) if supported else None,
+               language_macro_count=len(supported))
     if curriculum:
         c = curriculum
         row.update(quota=c.quota, stage=c.stage, draws=c.draws, multi_draws=c.multi_draws,

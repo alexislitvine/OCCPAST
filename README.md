@@ -266,6 +266,40 @@ The PST2 redesign introduces an explicit, versioned `pst2_v2` profile while pres
 
 ### PST2 quota pilot on Splinter
 
+For the recovery comparison, run `bash run_splinter_comparison.sh` in tmux
+with GPUs 0–2 available. It uses the current PST2 release and starts each
+pilot with only the November encoder (`INIT_CKPT`). Set `VENV_DIR` to the
+training environment if the code is in a separate checkout. The default
+output root for these experiments is `/home/adl38/occpast_runs`.
+Existing outputs are protected. Pass individual arm names to run a subset
+and use a fresh `RUN_TAG` for a new replicate.
+
+| Arm | Objective | Minimum share of multiple occupations |
+| --- | --- | --- |
+| canonical50 | Canonical components and boundary stop | 50% |
+| legacy90 | Historical block matching and double coverage | 90% |
+| legacy50 | Historical block matching and double coverage | 50% |
+| canonical90 | Canonical components and boundary stop | 90% |
+
+Each arm runs 10,000 optimizer steps with controlled augmentation, decoder
+dropout 0.1, seed 42, effective batch 1,020 and full validation every 2,000
+updates. Compare at matched steps using free decoding exact set match,
+multi-target recall, complete recovery and false multiples on singles.
+Historical block matching can reuse a candidate and sees the gold prefix
+during training. Treat it as an experimental baseline. Loss magnitudes
+are specific to each objective.
+
+New PST2 v2 `seq_acc` and `token_acc` are teacher-forced percentages.
+Scoring ignores everything after a predicted boundary stop, excludes
+masked rows and uses strict set matching. Historical raw padding scores
+are incompatible. Free decoding metrics in logs.csv are fractions.
+
+After reviewing results, select the objective for the adaptive run with
+`WINNING_OBJECTIVE=canonical_pst2 bash run_splinter_comparison.sh adaptive`
+or substitute `legacy_order_invariant`. This run starts at 90% with
+accumulation 2 and allows accumulation 4 after a qualifying 50% evaluation.
+The fixed comparisons intentionally omit the adaptive schedule.
+
 The direct launcher defaults to `gate_staged` and a separate `mixer-pst2_v2_splinter_gate_v1` output directory. The generic CLI and Slurm example default to `fixed`. Use the same release, worker count, world size and settings to resume a staged run. Use a new suffix for a fresh experiment.
 
 ```bash

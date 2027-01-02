@@ -260,7 +260,9 @@ AUG_UNK_LANG_PROB="${AUG_UNK_LANG_PROB:-0.0}"
 QUOTA_SCHEDULE_MODE="${QUOTA_SCHEDULE_MODE:-gate_staged}"
 SAMPLER_PHASE="${SAMPLER_PHASE:-multi_target_quota}"
 SAMPLER_SEED="${SAMPLER_SEED:-42}"
+MODEL_INIT_SEED="${MODEL_INIT_SEED:-42}"
 MIN_MULTI_TARGET_QUOTA="${MIN_MULTI_TARGET_QUOTA:-0.90}"
+ALLOW_LOWER_QUOTA_COMPARISON="${ALLOW_LOWER_QUOTA_COMPARISON:-0}"
 SAMPLER_MULTI_CODE_BOOST="${SAMPLER_MULTI_CODE_BOOST:-1.0}"
 SAMPLER_MAX_MULTI_CODE_SHARE="${SAMPLER_MAX_MULTI_CODE_SHARE:-1.0}"
 SAMPLER_LANG_SMOOTHING_ALPHA="${SAMPLER_LANG_SMOOTHING_ALPHA:-0.75}"
@@ -327,7 +329,10 @@ CMD_ARGS=(
   --expected-lookup-sha256 "$EXPECTED_LOOKUP_SHA256"
   --source-version "$SOURCE_VERSION"
   --resume-mode "$RESUME_MODE"
-  --loss-objective canonical_pst2
+  --loss-objective "${LOSS_OBJECTIVE:-canonical_pst2}"
+  --decoder-dropout "${DECODER_DROPOUT:-0}"
+  --warmup-pct "${WARMUP_PCT:-0.05}"
+  --use-gold-num-codes-loss
   --seq2seq-weight "$SEQ2SEQ_WEIGHT"
   --stop-loss-weight "$STOP_LOSS_WEIGHT"
   --learning-rate "$LEARNING_RATE"
@@ -354,6 +359,7 @@ CMD_ARGS+=(
   --quota-schedule-mode "$QUOTA_SCHEDULE_MODE"
   --sampler-phase "$SAMPLER_PHASE"
   --sampler-seed "$SAMPLER_SEED"
+  --model-init-seed "$MODEL_INIT_SEED"
   --min-multi-target-quota "$MIN_MULTI_TARGET_QUOTA"
   --enforce-min-multi-target-quota
   --sampler-multi-code-boost "$SAMPLER_MULTI_CODE_BOOST"
@@ -369,6 +375,13 @@ CMD_ARGS+=(
   --valid-pst2-decode-mode trie
 )
 
+if [[ "${LOSS_OBJECTIVE:-canonical_pst2}" == legacy_order_invariant ]]; then
+  CMD_ARGS+=(--enforce-double-coverage --guard-all-positive-gate)
+fi
+if [[ "$ALLOW_LOWER_QUOTA_COMPARISON" == "1" ]]; then
+  CMD_ARGS+=(--allow-lower-quota-comparison)
+fi
+
 if [[ "${QUOTA_CONTROL:-0}" == 1 ]]; then
   CMD_ARGS+=(--quota-control)
 fi
@@ -382,6 +395,9 @@ if [[ -n "${QUOTA_RESUME_STAGE:-}" ]]; then
   CMD_ARGS+=(--quota-resume-stage "$QUOTA_RESUME_STAGE")
 fi
 CMD_ARGS+=(--quota-initial-cap "${QUOTA_INITIAL_CAP:-12000}")
+if [[ -n "${QUOTA_INITIAL_MIN_F1:-}" ]]; then
+  CMD_ARGS+=(--quota-initial-min-f1 "$QUOTA_INITIAL_MIN_F1")
+fi
 if [[ -n "${QUOTA_LATE_GRAD_ACCUM:-}" ]]; then
   CMD_ARGS+=(--quota-late-grad-accum "$QUOTA_LATE_GRAD_ACCUM")
 fi
@@ -573,6 +589,7 @@ echo "SaveDir=${SAVE_DIR}"
 echo "DataRoot=${ALLOWED_DATA_ROOT}"
 echo "ExpectedLookupSHA256=${EXPECTED_LOOKUP_SHA256}"
 echo "QuotaSchedule=${QUOTA_SCHEDULE_MODE} FullValidationInterval=${FULL_VAL_INTERVAL}"
+echo "MinMultiTargetQuota=${MIN_MULTI_TARGET_QUOTA} AllowLowerQuotaComparison=${ALLOW_LOWER_QUOTA_COMPARISON} ModelInitSeed=${MODEL_INIT_SEED}"
 echo "PerGpuBS=${PER_GPU_BS} GradAccum=${GRAD_ACCUM_STEPS} EffectiveBS=$((PER_GPU_BS * NPROC_PER_NODE * GRAD_ACCUM_STEPS)) MaxSteps=${MAX_STEPS}"
 echo "Rendezvous=${MASTER_ADDR}:${MASTER_PORT}"
 

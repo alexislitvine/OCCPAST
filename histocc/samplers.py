@@ -397,6 +397,7 @@ class JointSamplerConfig:
     # Multi-target (>=2 distinct PST2 codes) quota & weighting controls (Req 2).
     min_multi_code_share: float = 0.0
     enforce_min_multi_target_quota: bool = False
+    allow_lower_quota_comparison: bool = False
     grad_accum_steps: int = 1
     multi_code_boost: float | Mapping[int, float] = 1.0
     max_multi_code_share: float = 1.0
@@ -415,6 +416,10 @@ class JointSamplerConfig:
     max_synthetic_negative_share: float = 0.0
     enforce_pilot_negative_cap: bool = True
     heldout_generator_families: frozenset[str] = frozenset()
+    coverage_round: bool = False
+    scheme_names: bool = False
+    rare_titles: bool = False
+    frequency_weighting: bool = False
 
     @classmethod
     def for_pst2_v2(
@@ -451,7 +456,9 @@ class JointSamplerConfig:
             raise ValueError(
                 f"min_multi_code_share ({self.min_multi_code_share}) must lie in [0, 1]."
             )
-        if self.enforce_min_multi_target_quota and self.min_multi_code_share < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+        if (self.enforce_min_multi_target_quota and
+                self.min_multi_code_share < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12 and
+                not self.allow_lower_quota_comparison):
             raise MultiTargetQuotaError(
                 f"enforce_min_multi_target_quota=True requires min_multi_code_share >= "
                 f"{MIN_MULTI_TARGET_DRAW_QUOTA:.2f} (Req 2); got {self.min_multi_code_share:.4f}.",
@@ -556,6 +563,7 @@ class SamplerAuditReport:
     family_repeat_stats: Mapping[str, float] = field(default_factory=dict)
     family_repeat_counts: Mapping[str, int] = field(default_factory=dict)
     top_repeated_families: tuple[tuple[str, int], ...] = ()
+    frequency_draws: Mapping[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -606,6 +614,7 @@ class SamplerAuditReport:
             "family_repeat_stats": dict(self.family_repeat_stats),
             "family_repeat_counts": dict(self.family_repeat_counts),
             "top_repeated_families": [list(item) for item in self.top_repeated_families],
+            "frequency_draws": dict(self.frequency_draws),
         }
 
 
@@ -810,6 +819,13 @@ def _extract_sampler_records(
 # ---------------------------------------------------------------------------
 
 
+def coverage_weight(count: int) -> float:
+    """Relative draw priority for a row's least frequent training code."""
+    if count < 1:
+        raise ValueError("Cannot sample a code with no training examples")
+    return 4.0 if count < 10 else 3.0 if count < 50 else 2.0 if count < 100 else 1.5 if count < 500 else 1.0
+
+
 class JointStratifiedBatchSampler(_TorchSampler):
     """Joint pre-tokenization sampler by ``(lang, source_family, distinct_code_count)``.
 
@@ -896,11 +912,23 @@ class JointStratifiedBatchSampler(_TorchSampler):
 
         # Separate ordinary records from negative records BEFORE stratification.
         self._ordinary_records: list[SamplerRecordMeta] = []
+        self._name_pool = []
+        self._rare_pool = []
         self._real_negative_records: list[SamplerRecordMeta] = []
         self._synthetic_negative_records: list[SamplerRecordMeta] = []
 
         for rec in self.records:
             if not rec.is_training_eligible_split:
+                continue
+            if rec.source_dataset == "pst2_rare_c":
+                if not self.config.rare_titles or rec.is_negative or rec.distinct_code_count != 1:
+                    raise ValueError("Unexpected experiment C record")
+                self._rare_pool.append(rec.index)
+                continue
+            if self.config.scheme_names and rec.source_dataset == "pst2_scheme_name":
+                if rec.is_negative or rec.distinct_code_count != 1:
+                    raise ValueError("Invalid scheme title")
+                self._name_pool.append(rec.index)
                 continue
             if rec.is_negative:
                 if rec.generator_family.strip().lower() in self._heldout_gen_families:
@@ -912,6 +940,23 @@ class JointStratifiedBatchSampler(_TorchSampler):
             else:
                 self._ordinary_records.append(rec)
 
+        if self.config.scheme_names:
+            if not self._name_pool or not self.config.coverage_round:
+                raise ValueError("Missing coverage-round scheme pool")
+            random.Random(self.config.seed).shuffle(self._name_pool)
+        if self.config.rare_titles:
+            if not self._rare_pool or not self.config.scheme_names or not self.config.frequency_weighting:
+                raise ValueError("Experiment C requires rare examples, names and weighting")
+            random.Random(self.config.seed + 1).shuffle(self._rare_pool)
+        self.coverage_weights = {}
+        if self.config.coverage_round or self.config.frequency_weighting:
+            codes = dataset.store.canonical_code_sets
+            counts = Counter(code for r in self._ordinary_records for code in set(codes[r.index]))
+            for r in self._ordinary_records:
+                row = codes[r.index]
+                if not row:
+                    raise ValueError(f"Missing training codes at ordinary row {r.index}")
+                self.coverage_weights[r.index] = coverage_weight(min(counts[c] for c in row))
         self._all_families: frozenset[str] = frozenset(r.source_family for r in self.records)
         self._multi_ordinary_records: list[SamplerRecordMeta] = [
             r for r in self._ordinary_records if r.distinct_code_count >= 2
@@ -944,8 +989,8 @@ class JointStratifiedBatchSampler(_TorchSampler):
     def active_quota(self) -> float:
         if self._stage is None:
             return float(self.config.min_multi_code_share)
-        from .quota_schedule import QUOTAS
-        return QUOTAS[self._stage]
+        from .quota_schedule import stage_quotas
+        return stage_quotas(self.config.coverage_round)[self._stage]
 
     def set_quota_stage(self, stage: int | None) -> None:
         """The configured 90% contract stays intact for fixed-mode samplers."""
@@ -976,7 +1021,9 @@ class JointStratifiedBatchSampler(_TorchSampler):
           and final_natural phase (when scheduled).
         """
         quota = self.active_quota
-        if self._stage is None and self.config.enforce_min_multi_target_quota and quota < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+        if (self._stage is None and self.config.enforce_min_multi_target_quota and
+                quota < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12 and
+                not self.config.allow_lower_quota_comparison):
             raise MultiTargetQuotaError(
                 f"Configured min_multi_code_share ({quota:.4f}) is below binding minimum "
                 f"{MIN_MULTI_TARGET_DRAW_QUOTA:.2f}.",
@@ -1371,6 +1418,17 @@ class JointStratifiedBatchSampler(_TorchSampler):
             tuple[str, int], dict[tuple[bool, bool], list[tuple[int, int, float, int]]]
         ] = defaultdict(lambda: defaultdict(list))
 
+        # Interleave by weighted family draw time within each stratum. Store
+        # the unscaled count as well so stale sibling entries can be refreshed.
+        def priority(fam_c, row_c, idx):
+            if not self.config.frequency_weighting:
+                return (fam_c, row_c, rng.random(), idx)
+            # Multiple occupations already get substantial oversampling via the quota.
+            weight = self.coverage_weights[idx]
+            if self._meta_by_index[idx].distinct_code_count > 1:
+                weight = min(2.0, weight)
+            return ((fam_c + rng.random()) / weight, row_c, fam_c, idx)
+
         for rec in pool:
             fam_c = family_draws[rec.source_family]
             if max_fam is not None and fam_c >= max_fam:
@@ -1378,7 +1436,7 @@ class JointStratifiedBatchSampler(_TorchSampler):
             key = (rec.lang, rec.distinct_code_count)
             stratum_counts[key] += 1
             flag = (rec.is_translation, rec.is_synthetic)
-            stratum_heaps[key][flag].append((fam_c, 0, rng.random(), rec.index))
+            stratum_heaps[key][flag].append(priority(fam_c, 0, rec.index))
 
         for flag_map in stratum_heaps.values():
             for heap in flag_map.values():
@@ -1412,7 +1470,8 @@ class JointStratifiedBatchSampler(_TorchSampler):
                     continue
                 # Lazily refresh stale family counts and discard capped families.
                 while heap:
-                    fam_c, r_c, tie, idx = heap[0]
+                    first, r_c, third, idx = heap[0]
+                    fam_c = third if self.config.frequency_weighting else first
                     rec = self._meta_by_index[idx]
                     actual_fam_c = family_draws[rec.source_family]
                     if max_fam is not None and actual_fam_c >= max_fam:
@@ -1420,7 +1479,7 @@ class JointStratifiedBatchSampler(_TorchSampler):
                         continue
                     if actual_fam_c != fam_c:
                         heapq.heappop(heap)
-                        heapq.heappush(heap, (actual_fam_c, r_c, rng.random(), idx))
+                        heapq.heappush(heap, priority(actual_fam_c, r_c, idx))
                         continue
                     break
                 if not heap:
@@ -1444,7 +1503,7 @@ class JointStratifiedBatchSampler(_TorchSampler):
                 synth_used += 1
             next_fam_c = family_draws[rec.source_family]
             if max_fam is None or next_fam_c < max_fam:
-                heapq.heappush(heap, (next_fam_c, row_draws[idx], rng.random(), idx))
+                heapq.heappush(heap, priority(next_fam_c, row_draws[idx], idx))
             return idx
 
         # Primary pass: draw allocated counts per stratum in deterministic order.
@@ -1778,11 +1837,14 @@ class JointStratifiedBatchSampler(_TorchSampler):
             family_repeat_stats=family_repeat_stats,
             family_repeat_counts=dict(sorted(fam_counts.items())),
             top_repeated_families=top_repeated_families,
+            frequency_draws=Counter(str(self.coverage_weights[i]) for i in indices
+                                    if i in self.coverage_weights) if self.coverage_weights else {},
         )
 
     def _build_quota_enforced_global_indices(
         self,
         *,
+        epoch: int,
         requested_total: int,
         quota: float,
         eff_phase: str,
@@ -1900,6 +1962,9 @@ class JointStratifiedBatchSampler(_TorchSampler):
 
         # Select remaining non-multi draws from singleton pool (falling back to multi pool if no singletons).
         single_needed = max(0, total_other_needed - len(neg_indices))
+        name_count = min(len(self._name_pool), single_needed // 20)
+        rare_count = min(len(self._rare_pool), single_needed // 20)
+        single_needed -= name_count + rare_count
         single_indices: list[int] = []
         single_cap_exhausted = False
         if single_needed > 0:
@@ -1925,6 +1990,12 @@ class JointStratifiedBatchSampler(_TorchSampler):
                 single_cap_exhausted = single_cap_exhausted or extra_exhausted
 
         other_pool = single_indices + neg_indices
+        if name_count:
+            start = epoch * name_count
+            other_pool.extend(self._name_pool[(start+i) % len(self._name_pool)] for i in range(name_count))
+        if rare_count:
+            start = epoch * rare_count
+            other_pool.extend(self._rare_pool[(start+i) % len(self._rare_pool)] for i in range(rare_count))
         rng.shuffle(multi_indices)
         rng.shuffle(other_pool)
 
@@ -2029,6 +2100,9 @@ class JointStratifiedBatchSampler(_TorchSampler):
         """Build ONE deterministic global batch plan and shard it cleanly to ``self.rank``."""
         use_epoch = self.epoch if epoch is None else int(epoch)
         eff_phase = self._effective_phase(use_epoch)
+        key = (self.seed, use_epoch, eff_phase, self._stage)
+        if self.config.coverage_round and getattr(self, "_plan_key", None) == key:
+            return self._cached_plan
         salt = "d2_joint_plan" if not self._stage else f"d2_joint_plan_stage_{self._stage}"
         rng = _make_plan_rng(self.seed, use_epoch, salt=salt)
 
@@ -2042,6 +2116,7 @@ class JointStratifiedBatchSampler(_TorchSampler):
 
         if active_quota > 0.0:
             global_indices_list, cap_exhausted = self._build_quota_enforced_global_indices(
+                epoch=use_epoch,
                 requested_total=requested_total,
                 quota=active_quota,
                 eff_phase=eff_phase,
@@ -2131,6 +2206,8 @@ class JointStratifiedBatchSampler(_TorchSampler):
             rank_batches=tuple(rank_batches_list),
             audit_report=audit,
         )
+        if self.config.coverage_round:
+            self._cached_plan, self._plan_key = plan, key
         return plan
 
     def iter_rank_batches(self, epoch: int | None = None) -> Iterator[list[int]]:
@@ -2167,6 +2244,10 @@ class JointStratifiedBatchSampler(_TorchSampler):
             self._cursor = start_cursor
             for pos in range(start_cursor, len(items)):
                 item = list(items[pos]) if as_list else items[pos]
+                if self.config.coverage_round and as_list:
+                    # Absolute global draw positions survive worker prefetch and resume.
+                    item = [(i, current_epoch, (pos*self.config.batch_size+j)*self.num_replicas+self.rank)
+                            for j, i in enumerate(item)]
                 self._cursor = pos + 1
                 yield item
             # Epoch finished cleanly: reset cursor and auto-advance epoch if configured.

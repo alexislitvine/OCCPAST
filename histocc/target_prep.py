@@ -2040,6 +2040,7 @@ def prepare_and_write_finetuning_data(
 def load_augmentation_guard_maps_from_cache(
     cache_dir: str | os.PathLike,
     *,
+    train_filename: str = "data_train.csv",
     target_cols: Sequence[str] | None = None,
     input_col: str = "occ1",
     language_col: str = "lang",
@@ -2057,7 +2058,9 @@ def load_augmentation_guard_maps_from_cache(
     """
     base = Path(cache_dir)
     heldout_path = base / DEFAULT_HELDOUT_KEYS_FILENAME
-    train_csv_path = base / "data_train.csv"
+    if train_filename not in {"data_train.csv","data_train_names.csv"}:
+        raise ValueError("Unexpected training cache name")
+    train_csv_path = base / train_filename
 
     heldout_keys: set[tuple[str, str]] = set()
     if heldout_path.is_file():

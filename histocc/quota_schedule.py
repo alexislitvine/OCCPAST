@@ -6,6 +6,11 @@ from dataclasses import asdict, dataclass, field
 import math
 
 QUOTAS = (0.90, 0.50, 0.20)
+COVERAGE_QUOTAS = (0.90, 0.50, 0.30)
+
+
+def stage_quotas(coverage_round=False):
+    return COVERAGE_QUOTAS if coverage_round else QUOTAS
 LIMITS = dict(window=3, min_f1=.88, spread=.025, drift=.01, recall=.85,
               false_multiple=(.06, .04, .04), code_recall=.40, pair_exact=.10,
               min_support=50, lang_recall=.75, recall_drop=.05, accuracy_drop=.03,
@@ -46,11 +51,15 @@ class Curriculum:
     accumulated: bool = False
 
     @property
+    def quotas(self):
+        return stage_quotas(self.config.get("coverage_round", False))
+
+    @property
     def quota(self):
-        return QUOTAS[self.stage]
+        return self.quotas[self.stage]
 
     def state(self):
-        return dict(version=VERSION, limits=LIMITS, quotas=QUOTAS, active_quota=self.quota,
+        return dict(version=VERSION, limits=LIMITS, quotas=self.quotas, active_quota=self.quota,
                     controller=asdict(self))
 
     @classmethod
@@ -112,7 +121,9 @@ class Curriculum:
         if self.pending:
             # More than one validation can fall within one epoch.
             self.pending = ""
-        for name, floor in (("f1", lim["min_f1"]), ("recall", lim["recall"]),
+        min_f1 = (self.config.get("initial_min_f1", lim["min_f1"]) if self.stage == 0
+                  else self.config.get("later_min_f1", lim["min_f1"]))
+        for name, floor in (("f1", min_f1), ("recall", lim["recall"]),
                             ("double_recall", lim["recall"]), ("code_recall", lim["code_recall"]),
                             ("pair_exact", lim["pair_exact"]), ("multi_exact", 0.)):
             if not _valid(g.get(name)) or g[name] < floor:

@@ -1060,9 +1060,19 @@ def _save_model_checkpoint(
         best_val_step=best_val_step,
         baseline_provenance=baseline_provenance,
     )
-    if write_step_file:
-        atomic_torch_save(states, os.path.join(save_dir, f'{current_step}.bin'))
-    atomic_torch_save(states, os.path.join(save_dir, filename))
+    latest = os.path.join(save_dir, filename)
+    numbered = os.path.join(save_dir, f'{current_step}.bin')
+    share = write_step_file and os.environ.get("PST2_LINK_MILESTONES") == "1"
+    if write_step_file and not share:
+        atomic_torch_save(states, numbered)
+    atomic_torch_save(states, latest)
+    if share:
+        # Subsequent saves replace the inode atomically, preserving this snapshot.
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=save_dir) as tmp:
+            link = os.path.join(tmp, "snapshot")
+            os.link(latest, link)
+            os.replace(link, numbered)
     if artifact_manifest is not None:
         manifest_dict = (
             artifact_manifest.to_dict()
@@ -1996,6 +2006,14 @@ def _select_eval_score_for_best_ckpt(
     return (None, gate_res) if return_gate_result else None
 
 
+def _explicit_fixed_comparison(sampler, quota: float) -> bool:
+    return (isinstance(sampler, JointStratifiedBatchSampler)
+            and sampler.config.allow_lower_quota_comparison
+            and sampler.config.enforce_min_multi_target_quota
+            and 0 < quota < MIN_MULTI_TARGET_DRAW_QUOTA
+            and sampler.active_quota == sampler.config.min_multi_code_share == quota)
+
+
 def train_one_epoch(
         model: Seq2SeqMixerOccCANINE,
         data_loader: Any,
@@ -2080,7 +2098,9 @@ def train_one_epoch(
                        or train_sampler.active_quota != eff_quota_target):
         raise RuntimeError("Sampler and quota controller disagree")
     eff_enforce_quota = bool(enforce_min_multi_target_quota)
-    if curriculum is None and eff_enforce_quota and eff_quota_target < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+    sampler = train_sampler if isinstance(train_sampler, JointStratifiedBatchSampler) else active_batch_sampler
+    if (curriculum is None and eff_enforce_quota and eff_quota_target < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12
+            and not _explicit_fixed_comparison(sampler, eff_quota_target)):
         raise MultiTargetQuotaError(
             f"enforce_min_multi_target_quota=True requires min_multi_target_quota >= "
             f"{MIN_MULTI_TARGET_DRAW_QUOTA:.2f}; got {eff_quota_target:.4f}.",
@@ -3002,8 +3022,11 @@ def train_one_epoch(
         and save_dir is not None
         and is_main_process
     ):
+        audit_data = sampler_for_audit.last_audit_report.to_dict()
+        if sampler_for_audit.config.coverage_round and epoch % 50:
+            audit_data.pop("family_repeat_counts", None)
         atomic_write_json(
-            sampler_for_audit.last_audit_report.to_dict(),
+            audit_data,
             os.path.join(save_dir, f"sampler_audit_epoch_{epoch}.json"),
         )
 
@@ -3296,11 +3319,23 @@ def evaluate(
                     code_labels=index_to_code,
                 )
 
+                # Match inference: PAD at a block boundary ends the sequence.
+                # Never use the gold count to truncate predictions. Internal
+                # PAD and duplicate blocks before STOP remain errors.
+                metric_output = v_out_s2s
+                metric_args = {}
+                if is_pst2_mixer_loss:
+                    blocks = v_out_s2s[:, :nb_blocks * block_size].argmax(-1).reshape(
+                        n_valid, nb_blocks, block_size)
+                    stopped = (blocks[:, :, 0] == PAD_IDX).long().cumsum(1) > 0
+                    metric_output = blocks.masked_fill(stopped.unsqueeze(-1), PAD_IDX).flatten(1).cpu()
+                    metric_args = dict(strict=True, valid_mask=flat_valid_mask)
+                metric_target = v_tgt_s2s[:, 1:].cpu()
                 # Explicitly named teacher_forced_* diagnostics (C1)
                 if eval_teacher_forced_diagnostics:
                     tf_diag_acc.update(
-                        v_out_s2s,
-                        v_tgt_s2s[:, 1:],
+                        metric_output,
+                        metric_target,
                         pad_idx=PAD_IDX,
                         nb_blocks=nb_blocks,
                         block_size=block_size,
@@ -3310,18 +3345,20 @@ def evaluate(
                     )
 
                 seq_acc, token_acc = order_invariant_accuracy(
-                    output=v_out_s2s,
-                    target=v_tgt_s2s[:, 1:],
+                    output=metric_output,
+                    target=metric_target,
                     pad_idx=PAD_IDX,
                     nb_blocks=nb_blocks,
                     block_size=block_size,
+                    **metric_args,
                 )
-                seq_correct_sum += float(seq_acc.item()) * n_valid
-                token_correct_sum += float(token_acc.item()) * n_valid
+                n_scored = sum(flat_valid_mask) if is_pst2_mixer_loss else n_valid
+                seq_correct_sum += float(seq_acc) * n_scored
+                token_correct_sum += float(token_acc) * n_scored
                 acc_denom += n_valid
 
                 if v_gold_n is not None:
-                    pred_tokens = v_out_s2s.argmax(dim=-1)
+                    pred_tokens = metric_output.to(v_gold_n.device) if is_pst2_mixer_loss else v_out_s2s.argmax(dim=-1)
                     block2_start = block_size
                     block2_end = block2_start + block_size
                     pred_block2_tokens = pred_tokens[:, block2_start:block2_end]
@@ -3345,6 +3382,8 @@ def evaluate(
                     valid_langs = [str(langs[i]) for i in valid_indices]
                     flat_correct = ((v_out_lin >= 0) == (v_tgt_lin >= .5)).all(dim=1).tolist()
                     for local_i, lang in enumerate(valid_langs):
+                        if is_pst2_mixer_loss and not flat_valid_mask[local_i]:
+                            continue
                         if flat_valid_mask[local_i]:
                             lang_flat[lang] += int(flat_correct[local_i])
                             lang_flat_n[lang] += 1
@@ -3354,14 +3393,15 @@ def evaluate(
                             lang_count[lang] = 0
                             gate_lang_confusion[lang] = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
                         sample_seq_acc, sample_token_acc = order_invariant_accuracy(
-                            output=v_out_s2s[local_i:local_i+1],
-                            target=v_tgt_s2s[local_i:local_i+1, 1:],
+                            output=metric_output[local_i:local_i+1],
+                            target=metric_target[local_i:local_i+1],
                             pad_idx=PAD_IDX,
                             nb_blocks=nb_blocks,
                             block_size=block_size,
+                            strict=is_pst2_mixer_loss,
                         )
-                        lang_seq_sum[lang] += float(sample_seq_acc.item())
-                        lang_tok_sum[lang] += float(sample_token_acc.item())
+                        lang_seq_sum[lang] += float(sample_seq_acc)
+                        lang_tok_sum[lang] += float(sample_token_acc)
                         lang_count[lang] += 1
 
                         if v_gold_n is not None:
@@ -3625,8 +3665,9 @@ def evaluate(
     eval_loss_avg = loss_total_sum / max(1, loss_denom)
     eval_loss_linear_avg = loss_linear_sum / max(1, loss_denom)
     eval_loss_seq2seq_avg = loss_seq2seq_sum / max(1, loss_denom)
-    eval_seq_acc_avg = seq_correct_sum / max(1, acc_denom)
-    eval_token_acc_avg = token_correct_sum / max(1, acc_denom)
+    seq_denom = flat_head_acc.total_valid if is_pst2_mixer_loss else acc_denom
+    eval_seq_acc_avg = seq_correct_sum / max(1, seq_denom)
+    eval_token_acc_avg = token_correct_sum / max(1, seq_denom)
     eval_flat_acc_avg = (100.0 * flat_head_acc.exact_matches / max(1, flat_head_acc.total_valid)
                          if eval_free_decoding else legacy_flat_correct_sum / max(1, acc_denom))
 
@@ -4765,7 +4806,8 @@ def train(
         )
     )
     if enforce_min_multi_target_quota:
-        if float(min_multi_target_quota) < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12:
+        if (float(min_multi_target_quota) < MIN_MULTI_TARGET_DRAW_QUOTA - 1e-12
+                and not _explicit_fixed_comparison(joint_sampler, float(min_multi_target_quota))):
             raise MultiTargetQuotaError(
                 f"enforce_min_multi_target_quota=True requires min_multi_target_quota >= "
                 f"{MIN_MULTI_TARGET_DRAW_QUOTA:.2f}; got {float(min_multi_target_quota):.4f}.",
@@ -4865,6 +4907,7 @@ def train(
     while current_step < total_steps or (curriculum and curriculum.pending_eval is not None):
         if curriculum:
             joint_sampler.set_quota_stage(curriculum.stage)
+        if curriculum and not has_step_schedule:
             late_phase_state["grad_accum_steps"] = (
                 curriculum.config["late_accum"] if curriculum.accumulated else curriculum.config["grad_accum_steps"]
             )

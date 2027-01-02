@@ -1707,6 +1707,25 @@ class TypedOccupationStore:
     def num_valid_occupational(self) -> int:
         return int(np.sum(self.occupational_loss_mask))
 
+    def audit_targets(self, formatter, split: str) -> None:
+        """Check actual prepared tensors against both label representations."""
+        cache = {}
+        for i in np.flatnonzero(self.occupational_loss_mask):
+            codes = tuple(self.canonical_code_sets[i])
+            if codes not in cache:
+                tokens = formatter.transform_label(list(codes))
+                if tokens is None or tuple(formatter.parse_pred_codes(tokens)) != codes:
+                    raise ValueError(f"{split}: formatter round trip failed for {codes!r}")
+                cache[codes] = tokens, tuple(sorted(self.map_code_label[c] for c in codes))
+            tokens, ids = cache[codes]
+            if (not codes or len(set(codes)) != len(codes)
+                    or len(codes) != self.distinct_counts[i]
+                    or ids != tuple(sorted(self.sparse_flat_ids[i]))
+                    or not np.array_equal(tokens, self.sequence_targets[i])):
+                raise ValueError(f"{split}: inconsistent targets at row {self.row_ids[i]}")
+        print(f"{split}: audited {self.num_valid_occupational} occupational rows, "
+              f"{len(cache)} distinct sequences", flush=True)
+
     @property
     def num_negative_rows(self) -> int:
         return int(np.sum(self.is_negative))
@@ -2555,7 +2574,10 @@ class PreparedOccupationDataset(Dataset):
     def __len__(self) -> int:
         return len(self.store)
 
-    def __getitem__(self, idx: int) -> dict[str, Any]:
+    def __getitem__(self, idx: int | tuple[int, int, int]) -> dict[str, Any]:
+        epoch, draw_idx = self.epoch, None
+        if isinstance(idx, tuple):
+            idx, epoch, draw_idx = idx
         s = self.store
         raw_text = s.raw_texts[idx]
         lang = s.langs[idx]
@@ -2578,9 +2600,11 @@ class PreparedOccupationDataset(Dataset):
             and self.controlled_augmenter is not None
             and occ_mask
             and not bool(s.is_negative[idx])
+            and s.sources[idx] not in {"pst2_scheme_name", "pst2_rare_c"}
         ):
-            draw_idx = self._draw_counts.get(idx, 0)
-            self._draw_counts[idx] = draw_idx + 1
+            if draw_idx is None:
+                draw_idx = self._draw_counts.get(idx, 0)
+                self._draw_counts[idx] = draw_idx + 1
             aug_rec = AugmentationRecord(
                 record_id=row_id,
                 text=raw_text,
@@ -2596,7 +2620,7 @@ class PreparedOccupationDataset(Dataset):
             )
             aug_res = self.controlled_augmenter.augment(
                 aug_rec,
-                epoch=self.epoch,
+                epoch=epoch,
                 draw_idx=draw_idx,
             )
             cand_prepared = build_model_input(
